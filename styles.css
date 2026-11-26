@@ -1914,3 +1914,381 @@
   width: 30px;
   height: 30px;
 }
+
+.remote-sync-git {
+  width: min(850px, 95vw);
+}
+.remote-sync-git .modal-content {
+  overflow-y: auto;
+  max-height: 78dvh;
+}
+.remote-sync-git .remote-sync-git-page {
+  display: flex;
+  flex-direction: column;
+  height: min(76dvh, 800px);
+  gap: 10px;
+}
+.remote-sync-git-page > :not(.remote-sync-git-accordion) {
+  flex-shrink: 0;
+}
+.remote-sync-git-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+}
+.remote-sync-git .remote-sync-git-header .remote-sync-eyebrow {
+  grid-column: 1;
+  margin: 0 0 3px;
+  font-size: var(--font-ui-smaller);
+}
+.remote-sync-git .remote-sync-git-header h2 {
+  grid-column: 1;
+  margin: 0;
+  font-size: var(--font-ui-large);
+}
+.remote-sync-git-toolbar {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+.remote-sync-git-toolbar,
+.remote-sync-git-summary,
+.remote-sync-git-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.remote-sync-git-summary,
+.remote-sync-git-setup {
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+.remote-sync-git-setup .setting-item,
+.remote-sync-git-setup .setting-item-control {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.remote-sync-git-branch {
+  flex: 1 1 200px;
+}
+.remote-sync-git-branch,
+.remote-sync-git-action,
+.remote-sync-git-icon-button,
+.remote-sync-git-file-name,
+.remote-sync-git-section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.remote-sync-git-branch strong {
+  overflow-wrap: anywhere;
+}
+.remote-sync-git-action > span:first-child,
+.remote-sync-git-branch > span:first-child,
+.remote-sync-git-file-name > span:first-child,
+.remote-sync-git-section-toggle > span,
+.remote-sync-git-icon-button > span {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.remote-sync-git-action svg,
+.remote-sync-git-icon-button svg,
+.remote-sync-git-branch svg,
+.remote-sync-git-section-toggle svg,
+.remote-sync-git-file-name svg,
+.remote-sync-git-entry svg {
+  width: 15px;
+  height: 15px;
+}
+.remote-sync-git .remote-sync-git-icon-button {
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+  color: var(--text-muted);
+}
+.remote-sync-git .remote-sync-git-icon-button,
+.remote-sync-git .remote-sync-git-section-toggle,
+.remote-sync-git .remote-sync-git-file-name {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.remote-sync-git .remote-sync-git-icon-button:hover:enabled,
+.remote-sync-git .remote-sync-git-section-toggle:hover,
+.remote-sync-git .remote-sync-git-file-name:hover:enabled {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.remote-sync-git-feedback,
+.remote-sync-git-empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.remote-sync-git-accordion {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+  overflow: hidden;
+}
+.remote-sync-git-section {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+}
+.remote-sync-git-section + .remote-sync-git-section {
+  border-top: 1px solid var(--background-modifier-border);
+}
+.remote-sync-git-section.is-expanded {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.remote-sync-git-section h3 {
+  flex-shrink: 0;
+  margin: 0;
+}
+.remote-sync-git .remote-sync-git-section-toggle {
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 0;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.remote-sync-git .remote-sync-git-section-toggle[aria-expanded="true"] {
+  color: var(--text-accent);
+}
+.remote-sync-git .remote-sync-git-section-toggle:focus-visible {
+  outline-offset: -2px;
+}
+.remote-sync-git-panel-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+.remote-sync-git-panel-scroll[hidden] {
+  display: none;
+}
+.remote-sync-git input[type="search"] {
+  margin-block: 8px;
+  width: 100%;
+}
+.remote-sync-git-file-group h4,
+.remote-sync-git-file-group summary {
+  margin: 0;
+  padding: 6px 4px;
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+}
+.remote-sync-git-count {
+  float: inline-end;
+  min-width: 1.75em;
+  padding: 0 6px;
+  border-radius: 12px;
+  text-align: center;
+  background: var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+.remote-sync-git-file-group .remote-sync-git-empty {
+  padding: 1px 4px 6px 24px;
+}
+.remote-sync-git-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.remote-sync-git-file,
+.remote-sync-git-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  min-width: 0;
+}
+.remote-sync-git-file:last-child,
+.remote-sync-git-entry:last-child {
+  border-bottom: 0;
+}
+.remote-sync-git-file-name {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  min-height: 29px;
+  padding: 3px 4px;
+}
+.remote-sync-git-file-name .remote-sync-git-basename,
+.remote-sync-git-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.remote-sync-git-file-name > span:first-child,
+.remote-sync-git-path {
+  color: var(--text-muted);
+}
+.remote-sync-git-path,
+.remote-sync-git-file-state {
+  font-size: var(--font-ui-smaller);
+}
+.remote-sync-git-file-state {
+  flex-shrink: 0;
+}
+.remote-sync-git-file-state.is-untracked {
+  color: var(--color-green);
+}
+.remote-sync-git-file-state.is-conflict {
+  color: var(--color-red);
+}
+.remote-sync-git-entry {
+  padding: 7px 4px;
+  overflow-wrap: anywhere;
+}
+.remote-sync-git-entry > span {
+  color: var(--text-accent);
+}
+.remote-sync-git-entry small {
+  display: block;
+  color: var(--text-muted);
+}
+.remote-sync-git-diff {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.remote-sync-git-preview {
+  max-height: 40vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.remote-sync-git-count {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent, white);
+}
+.remote-sync-git-file-state.is-a,
+.remote-sync-git-file-state.is-u {
+  color: var(--color-green);
+}
+.remote-sync-git-file-state.is-m {
+  color: var(--color-orange);
+}
+.remote-sync-git-file-state.is-d {
+  color: var(--color-red);
+}
+.remote-sync-git-commit {
+  width: 100%;
+}
+.remote-sync-git-commit summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.remote-sync-git-commit-files {
+  padding: 6px 0 0 24px;
+}
+.remote-sync-git-commit-file {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  overflow-wrap: anywhere;
+  padding: 3px 0;
+}
+.remote-sync-diff-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  overflow: auto;
+  max-height: 65vh;
+  border: 1px solid var(--background-modifier-border);
+}
+.remote-sync-diff-heading {
+  position: sticky;
+  top: 0;
+  padding: 8px;
+  background: var(--background-secondary);
+  z-index: 1;
+}
+.remote-sync-diff-line {
+  display: flex;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+}
+.remote-sync-diff-line:nth-child(even) {
+  border-right: 1px solid var(--background-modifier-border);
+}
+.remote-sync-diff-line.is-removed {
+  background: color-mix(in srgb, var(--color-red) 20%, transparent);
+}
+.remote-sync-diff-line.is-added {
+  background: color-mix(in srgb, var(--color-green) 20%, transparent);
+}
+.remote-sync-diff-number {
+  flex: 0 0 3em;
+  padding-right: 8px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+}
+.remote-sync-diff-line code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: transparent;
+}
+.remote-sync-diff-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.remote-sync-git-file-group summary .remote-sync-git-icon-button {
+  display: inline-flex;
+  float: inline-end;
+  margin: -4px 4px;
+}
+.remote-sync-git-commit-link {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.remote-sync-git-commit-link:hover {
+  color: var(--text-accent);
+}
+.remote-sync-git .remote-sync-git-commit-link {
+  appearance: none;
+  height: auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-normal);
+  cursor: pointer;
+}
+.remote-sync-git .remote-sync-git-commit-link:hover {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-accent);
+}
+.remote-sync-git .remote-sync-git-commit-link:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+.remote-sync-git-file-group > .remote-sync-git-list {
+  padding-inline-start: 20px;
+}

@@ -27,6 +27,7 @@ import { HistoryModal } from "./ui/HistoryModal";
 import { dismissNotifications, notify } from "./ui/Notifications";
 import { localRoot, ROOT } from "./utils/paths";
 import { IgnoreRules } from "./utils/IgnoreRules";
+import { isGitMetadata } from "./utils/gitPath";
 export default class RemoteSyncPlugin extends Plugin {
   credentials!: CredentialStore;
   state!: SyncStateStore;
@@ -36,6 +37,7 @@ export default class RemoteSyncPlugin extends Plugin {
   private auth = new Map<string, OAuthManager>();
   selectionVersion = 0;
   private scanBusy = false;
+  private gitWriting = false;
   private abort = new AbortController();
   private disposed = false;
   readonly http: Http = async (req) => {
@@ -77,6 +79,19 @@ export default class RemoteSyncPlugin extends Plugin {
       id: "review-changes",
       name: "Review Status",
       callback: () => this.run(() => this.openReview()),
+    });
+    this.addCommand({
+      id: "git",
+      name: "Git",
+      callback: () => {
+        void import("./ui/GitModal")
+          .then(({ GitModal }) => {
+            if (!this.disposed) new GitModal(this).open();
+          })
+          .catch(() =>
+            notify("Remote Sync: Git could not be loaded.", "error"),
+          );
+      },
     });
     this.addCommand({
       id: "lock-credentials",
@@ -153,10 +168,22 @@ export default class RemoteSyncPlugin extends Plugin {
     for (const manager of this.auth.values()) manager.lock();
     this.auth.clear();
   }
+  async withGitVaultWrite(task: () => Promise<void>): Promise<void> {
+    this.ensureIdle();
+    this.gitWriting = true;
+    try {
+      await task();
+    } finally {
+      this.gitWriting = false;
+      this.invalidateReviews();
+    }
+  }
   private ensureIdle(): void {
     if (this.disposed) throw new Error("Remote Sync unloaded");
-    if (this.scanBusy || this.executor?.busy)
-      throw new Error("Finish or cancel the active scan or sync first");
+    if (this.scanBusy || this.executor?.busy || this.gitWriting)
+      throw new Error(
+        "Finish or cancel the active scan, sync or Git update first",
+      );
   }
   private invalidateReviews(): void {
     this.selectionVersion++;
@@ -248,6 +275,8 @@ export default class RemoteSyncPlugin extends Plugin {
   async addLocalFolder(path: string): Promise<void> {
     this.ensureIdle();
     const folder = localRoot(path.trim());
+    if (isGitMetadata(folder))
+      throw new Error("Git metadata cannot be synchronized through Drive");
     const guard = await desktopGuard(this.app.vault, folder);
     new VaultBackend(this.app.vault, guard, folder, this.privateDirectory);
     await guard(folder);
@@ -629,8 +658,8 @@ export default class RemoteSyncPlugin extends Plugin {
     this.invalidateReviews();
   }
   async scan(onStatus?: (message: string) => void): Promise<Review> {
-    if (this.scanBusy || this.executor?.busy)
-      throw new Error("Scan or Apply already active");
+    if (this.scanBusy || this.executor?.busy || this.gitWriting)
+      throw new Error("A scan, Apply or Git update is already active");
     this.scanBusy = true;
     try {
       onStatus?.("Unlocking credentials…");
@@ -642,8 +671,11 @@ export default class RemoteSyncPlugin extends Plugin {
         localFolder = this.localFolder;
       if (!c.folderId)
         throw new Error("Select a remote folder in Remote Sync settings");
+      if (isGitMetadata(localFolder))
+        throw new Error("Git metadata cannot be synchronized through Drive");
       const ignoreRules = new IgnoreRules(this.state.state.ignorePatterns);
       const isIgnored = (path: string) =>
+        isGitMetadata(path) ||
         ignoreRules.matches(
           localFolder && path ? `${localFolder}/${path}` : localFolder || path,
         );

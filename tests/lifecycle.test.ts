@@ -20,7 +20,7 @@ function fixture() {
   const plugin = new RemoteSyncPlugin({} as App, {
     id: "obsidian-remote-sync",
     name: "Remote Sync",
-    version: "1.7.0",
+    version: "2.0.0",
     minAppVersion: "1.8.7",
     description: "",
     author: "",
@@ -145,7 +145,11 @@ describe("manual observation pipeline", () => {
             ? { type: "file", mtime: 1000, ctime: 1, size: 8 }
             : null,
       ),
-      list: vi.fn(async () => ({ files: ["materials/a.pdf"], folders: [] })),
+      list: vi.fn(async (path: string) => {
+        if (path !== "materials")
+          throw new Error(`Unexpected directory: ${path}`);
+        return { files: ["materials/a.pdf"], folders: ["materials/.git"] };
+      }),
       readBinary: vi.fn(
         async () => new TextEncoder().encode("original").buffer,
       ),
@@ -167,7 +171,16 @@ describe("manual observation pipeline", () => {
                 ownedByMe: true,
                 capabilities: { canAddChildren: true },
               }
-            : { files: [] };
+            : {
+                files: [
+                  {
+                    id: "git-metadata",
+                    parents: ["folder"],
+                    name: ".git",
+                    mimeType: "application/vnd.google-apps.folder",
+                  },
+                ],
+              };
       return {
         status: 200,
         headers: {},
@@ -191,6 +204,9 @@ describe("manual observation pipeline", () => {
       "a long passphrase",
     );
     const first = await f.plugin.scan();
+    expect(first.changes).toHaveLength(1);
+    expect(first.remote.files).toEqual({});
+    expect(adapter.list).not.toHaveBeenCalledWith("materials/.git");
     expect(first.changes[0]!.classification).toBe("Local addition");
     expect(f.plugin.state.state.baselines).toEqual({});
     const key = first.changes[0]!.key,
