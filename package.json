@@ -1,6 +1,6 @@
 {
   "name": "obsidian-remote-sync",
-  "version": "1.7.0",
+  "version": "2.0.0",
   "private": true,
   "description": "Selectively sync Obsidian vault attachments and files with remote drives.",
   "scripts": {
@@ -15,7 +15,9 @@
     "check:bundle": "node scripts/check-bundle.mjs"
   },
   "dependencies": {
-    "@noble/hashes": "1.8.0"
+    "@noble/hashes": "1.8.0",
+    "buffer": "6.0.3",
+    "isomorphic-git": "1.44.17"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",
