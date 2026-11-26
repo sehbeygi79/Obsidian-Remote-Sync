@@ -1,3 +1,3 @@
 # Third-party notices
 
-Runtime dependency: @noble/hashes, copyright Paul Miller, MIT license. Its license is preserved in the source dependency and the production JavaScript legal comments. Build/test tools and the Obsidian type package are development dependencies and are not shipped in the runtime bundle. Obsidian itself is provided by the host application.
+The plugin bundles `@noble/hashes` by Paul Miller, `isomorphic-git`, and the browser `buffer` implementation and their bundled dependencies. The production JavaScript includes their license and attribution texts. Native Git is installed separately by the user. Build and test tools and the Obsidian type package are development dependencies. Obsidian itself is provided by the host application.
