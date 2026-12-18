@@ -16,6 +16,11 @@ import {
   type RemoteProfile,
 } from "./RemoteConfiguration";
 import { randomId } from "../utils/hashing";
+import {
+  validateGitAuth,
+  validateGitCredentialRemote,
+} from "../git/credentials";
+import type { GitAuth } from "../git/types";
 
 export class CredentialStore {
   private clear: RemoteConfiguration | null = null;
@@ -50,6 +55,38 @@ export class CredentialStore {
     if (!account) throw new Error("Google account no longer exists");
     return account.credentials;
   }
+  gitCredentialRemotes(): string[] {
+    if (!this.clear) return [];
+    return this.configuration.gitCredentials
+      .map((entry) => entry.remote)
+      .sort((a, b) => a.localeCompare(b));
+  }
+  gitCredential(remote: string): GitAuth | null {
+    if (!this.clear) throw new Error("Credentials locked");
+    const name = validateGitCredentialRemote(remote);
+    const entry = this.configuration.gitCredentials.find(
+      (item) => item.remote === name,
+    );
+    return entry ? { username: entry.username, token: entry.token } : null;
+  }
+  async saveGitCredential(remote: string, auth: GitAuth): Promise<void> {
+    const name = validateGitCredentialRemote(remote);
+    const value = validateGitAuth(auth);
+    await this.update((next) => {
+      const entry = next.gitCredentials.find((item) => item.remote === name);
+      if (entry) Object.assign(entry, value);
+      else next.gitCredentials.push({ remote: name, ...value });
+    });
+  }
+  async forgetGitCredential(remote: string): Promise<void> {
+    const name = validateGitCredentialRemote(remote);
+    if (!this.envelope) return;
+    await this.update((next) => {
+      next.gitCredentials = next.gitCredentials.filter(
+        (item) => item.remote !== name,
+      );
+    });
+  }
   lock(): void {
     this.revision++;
     this.clear = null;
@@ -72,6 +109,20 @@ export class CredentialStore {
       throw new Error("Credentials locked during unlock");
     this.envelope = next;
     this.clear = result.configuration;
+    this.key = result.key;
+  }
+  async initialize(passphrase: string): Promise<void> {
+    const revision = this.revision;
+    if (this.envelope) throw new Error("Credentials already exist");
+    const config = emptyConfiguration();
+    const result = await encrypt(config, passphrase);
+    if (revision !== this.revision)
+      throw new Error("Credentials locked during save");
+    await this.save(result.envelope);
+    if (revision !== this.revision)
+      throw new Error("Credentials locked during save");
+    this.envelope = result.envelope;
+    this.clear = config;
     this.key = result.key;
   }
   async install(credentials: Credentials, passphrase: string): Promise<void> {
@@ -202,6 +253,7 @@ export class CredentialStore {
       remotes: [remote],
       activeRemoteId: remote.id,
       activeAccountId: remote.accountRef,
+      gitCredentials: [],
     };
     return seal(config, this.key, this.envelope.salt);
   }

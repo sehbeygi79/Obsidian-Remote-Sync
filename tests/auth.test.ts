@@ -1,8 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
-import { migrateCredentials } from "../src/auth/RemoteConfiguration";
+import {
+  migrateCredentials,
+  validateConfiguration,
+} from "../src/auth/RemoteConfiguration";
 import { CredentialStore } from "../src/auth/CredentialStore";
 import {
   decrypt,
+  decryptConfiguration,
   encrypt,
   parseEnvelope,
   validateCredentials,
@@ -10,6 +14,10 @@ import {
   type Credentials,
   type Envelope,
 } from "../src/auth/CredentialEncryption";
+import {
+  migrateLegacyGitCredentials,
+  parseLegacyGitCredentials,
+} from "../src/git/credentials";
 import { OAuthManager, exchangeCode } from "../src/auth/OAuthManager";
 import { EncryptedConfig } from "../src/auth/EncryptedConfig";
 import { bytes } from "./helpers";
@@ -136,6 +144,104 @@ describe("encrypted credentials and transfer", () => {
     expect(
       (await decrypt(s.envelope!, "new long passphrase")).credentials,
     ).toEqual(c);
+  });
+  it("encrypts per-remote Git tokens in the credential bundle and excludes them from exports", async () => {
+    let disk: Envelope | null = null;
+    const store = new CredentialStore(null, async (envelope) => {
+      disk = envelope;
+    });
+    await store.install({ ...c }, pass);
+    const auth = { username: "octocat", token: "github-secret-token" };
+    await store.saveGitCredential("origin", auth);
+    expect(store.gitCredential("origin")).toEqual(auth);
+    expect(store.gitCredentialRemotes()).toEqual(["origin"]);
+    expect(JSON.stringify(disk)).not.toContain(auth.token);
+    expect(JSON.stringify(disk)).not.toContain(auth.username);
+    const exported = await store.export(store.remotes[0]!.id);
+    expect(
+      (await decryptConfiguration(exported, pass)).configuration,
+    ).toMatchObject({ gitCredentials: [] });
+    store.lock();
+    expect(store.gitCredentialRemotes()).toEqual([]);
+    expect(() => store.gitCredential("origin")).toThrow("Credentials locked");
+    await store.unlock(pass);
+    expect(store.gitCredential("origin")).toEqual(auth);
+    await store.changePassphrase(pass, "another long passphrase");
+    expect(
+      (await decryptConfiguration(store.envelope!, "another long passphrase"))
+        .configuration.gitCredentials,
+    ).toEqual([{ remote: "origin", ...auth }]);
+    await store.forgetGitCredential("origin");
+    expect(store.gitCredential("origin")).toBeNull();
+  });
+  it("initializes a Git-only bundle and migrates legacy credentials once", async () => {
+    let disk: Envelope | null = null;
+    const store = new CredentialStore(null, async (envelope) => {
+      disk = envelope;
+    });
+    await store.initialize(pass);
+    expect(store.unlocked).toBe(true);
+    expect(store.accounts).toEqual([]);
+    const file = "private/git-credentials.json";
+    const files = new Map<string, string>([
+      [
+        file,
+        JSON.stringify({
+          version: 1,
+          remotes: [
+            {
+              remote: "origin",
+              username: "octo",
+              token: "legacy-secret",
+            },
+          ],
+        }),
+      ],
+    ]);
+    const adapter = {
+      exists: async (path: string) => files.has(path),
+      read: async (path: string) => files.get(path)!,
+      remove: async (path: string) => {
+        files.delete(path);
+      },
+    };
+    const bridge = {
+      load: async (remote: string) => store.gitCredential(remote),
+      save: (remote: string, auth: { username: string; token: string }) =>
+        store.saveGitCredential(remote, auth),
+    };
+    await migrateLegacyGitCredentials(adapter, file, bridge);
+    expect(files.has(file)).toBe(false);
+    expect(store.gitCredential("origin")).toEqual({
+      username: "octo",
+      token: "legacy-secret",
+    });
+    expect(JSON.stringify(disk)).not.toContain("legacy-secret");
+    files.set(
+      file,
+      JSON.stringify({
+        version: 1,
+        remotes: [{ remote: "origin", username: "new", token: "new-secret" }],
+      }),
+    );
+    await migrateLegacyGitCredentials(adapter, file, bridge);
+    expect(files.has(file)).toBe(false);
+    expect(store.gitCredential("origin")).toEqual({
+      username: "octo",
+      token: "legacy-secret",
+    });
+    expect(() => parseLegacyGitCredentials("{}")).toThrow(
+      "Stored Git credentials could not be read.",
+    );
+    expect(
+      validateConfiguration({
+        version: 2,
+        accounts: [],
+        remotes: [],
+        activeRemoteId: "",
+        activeAccountId: "",
+      }).gitCredentials,
+    ).toEqual([]);
   });
   it("disconnect removes encrypted state and memory", async () => {
     const save = vi.fn(),

@@ -1,10 +1,12 @@
 import { Modal, Platform, Setting, setIcon } from "obsidian";
 import type RemoteSyncPlugin from "../main";
 import { VaultGit } from "../git/VaultGit";
+import { validateGitAuth } from "../git/credentials";
 import type { GitAuth, GitChange, GitCommit } from "../git/types";
-import { confirm, form } from "./Dialogs";
+import { confirm, form, type Field } from "./Dialogs";
 import { pageHeader } from "./PageHeader";
 import { notify } from "./Notifications";
+import { photoSelector } from "./PhotoSelector";
 
 const SECTIONS = [
   { id: "status", label: "Git Status", icon: "git-branch" },
@@ -27,13 +29,17 @@ export class GitModal extends Modal {
   private interrupted = false;
   private error = "";
   private feedback = "";
-  private query = "";
-  private auth?: GitAuth;
+  private message = "";
+  private readonly auth = new Map<string, GitAuth>();
   private author = { name: "", email: "" };
 
   constructor(private plugin: RemoteSyncPlugin) {
     super(plugin.app);
-    this.git = new VaultGit(plugin.app.vault, plugin.privateDirectory);
+    this.git = new VaultGit(
+      plugin.app.vault,
+      plugin.privateDirectory,
+      plugin.gitCredentialSource(),
+    );
   }
   onOpen() {
     this.modalEl.addClass("remote-sync-git");
@@ -43,7 +49,7 @@ export class GitModal extends Modal {
   }
   onClose() {
     this.closed = true;
-    this.auth = undefined;
+    this.auth.clear();
     this.contentEl.empty();
   }
 
@@ -58,6 +64,7 @@ export class GitModal extends Modal {
       this.running = true;
       this.error = "";
       this.feedback = "";
+      if (!this.plugin.credentials.unlocked) this.auth.clear();
       this.render();
       try {
         await task();
@@ -77,8 +84,7 @@ export class GitModal extends Modal {
     this.interrupted = await this.git.interrupted();
     this.loaded = true;
   }
-  private async credentials() {
-    if (this.auth) return this.auth;
+  private async promptCredentials() {
     const values = await form(
       this.app,
       "GitHub authentication",
@@ -86,17 +92,31 @@ export class GitModal extends Modal {
         { key: "username", label: "GitHub username" },
         { key: "token", label: "Personal access token", secret: true },
       ],
-      "Use a token with access to this private repository. The Git page keeps it in memory until you close the page or forget it.",
+      "Use a token with access to this private repository. The token is saved encrypted in your Remote Sync credentials for this remote until you choose Forget token.",
     );
     if (!values || this.closed) return null;
-    const username = values.username?.trim() ?? "",
-      token = values.token?.trim() ?? "";
+    const token = values.token ?? "";
     values.token = "";
-    if (!/^[\w-]+$/u.test(username) || !token || /\s/u.test(token))
-      throw new Error(
-        "Enter your GitHub username and a valid personal access token.",
-      );
-    return (this.auth = { username, token });
+    return validateGitAuth({ username: values.username, token });
+  }
+  private async credentials(remote = this.info?.repo.remote ?? "") {
+    if (!remote)
+      throw new Error("Set a GitHub upstream for this branch first.");
+    if (!this.plugin.credentials.unlocked) this.auth.clear();
+    await this.plugin.unlockGit();
+    if (this.closed) return null;
+    const cached = this.auth.get(remote);
+    if (cached) return cached;
+    const saved = await this.git.loadCredentials(remote);
+    if (saved) {
+      this.auth.set(remote, saved);
+      return saved;
+    }
+    const entered = await this.promptCredentials();
+    if (!entered || this.closed) return null;
+    await this.git.saveCredentials(remote, entered);
+    this.auth.set(remote, entered);
+    return entered;
   }
   private async setup(mode: "clone" | "attach") {
     const values = await form(
@@ -109,10 +129,13 @@ export class GitModal extends Modal {
       "Leave the branch empty to use the GitHub default branch.",
     );
     if (!values || this.closed) return;
-    const auth = await this.credentials();
+    const auth = await this.promptCredentials();
     if (!auth || this.closed) return;
+    await this.plugin.unlockGit();
+    if (this.closed) return;
+    let complete = false;
     await this.plugin.withGitVaultWrite(async () => {
-      const complete = await this.git.setup(
+      complete = await this.git.setup(
         values.url!,
         values.branch!,
         auth,
@@ -128,6 +151,11 @@ export class GitModal extends Modal {
         this.feedback =
           "Git history is connected. Select the files and folders to manage.";
     });
+    if (complete && !this.closed) {
+      const remote = (await this.git.overview()).repo.remote ?? "origin";
+      await this.git.saveCredentials(remote, auth);
+      this.auth.set(remote, auth);
+    }
     await this.refresh();
   }
   private async preview(
@@ -151,90 +179,146 @@ export class GitModal extends Modal {
     );
     return result && !this.closed;
   }
-  private async editScope() {
-    const previous = await this.git.scope();
-    const selection = await new Promise<string | null>((resolve) => {
-      class GitPaths extends Modal {
-        private chosen: string | null = null;
-        onOpen() {
-          pageHeader(this.contentEl, "Git file and folder selection");
-          this.contentEl.createEl("p", {
-            text: "Enter one vault-relative file or folder per line. Use ./ for the whole vault. This selection is independent of Google Drive.",
-          });
-          const input = this.contentEl.createEl("textarea", {
-            cls: "remote-sync-ignore-input",
-            attr: {
-              "aria-label": "Vault paths managed by Git",
-              rows: "7",
-              placeholder: "Notes/\nREADME.md",
-            },
-          });
-          input.value = previous.map((path) => path || "./").join("\n");
-          new Setting(this.contentEl)
-            .addButton((b) =>
-              b.setButtonText("Cancel").onClick(() => this.close()),
-            )
-            .addButton((b) =>
-              b
-                .setButtonText("Save selection")
-                .setCta()
-                .onClick(() => {
-                  this.chosen = input.value;
-                  this.close();
-                }),
-            );
-          input.focus();
-        }
-        onClose() {
-          resolve(this.chosen);
-          this.contentEl.empty();
-        }
-      }
-      new GitPaths(this.app).open();
-    });
-    if (selection === null || this.closed) return;
-    await this.git.saveScope(selection);
-    await this.refresh();
+  private repoLabel(url: string): string {
+    try {
+      const path = new URL(url).pathname.replace(/^\/+|\.git$/gu, "");
+      return path || url;
+    } catch {
+      return url;
+    }
   }
-  private async configureRemote() {
+  private async addLocalPath() {
     const values = await form(
       this.app,
-      "Set GitHub upstream",
+      "Add Git path",
+      [{ key: "path", label: "Vault-relative file or folder path" }],
+      "Enter a vault-relative file or folder, or ./ for the entire vault. This selection is independent of Google Drive.",
+    );
+    if (!values || this.closed) return;
+    await this.git.selectScope(values.path ?? "");
+    await this.refresh();
+  }
+  private async removeLocalPath(path: string) {
+    if (!path) return;
+    if (
+      !(await confirm(
+        this.app,
+        "Remove Git path",
+        `Remove ${path} from the saved Git path choices? Files and Git history are kept.`,
+      ))
+    )
+      return;
+    if (this.closed) return;
+    await this.git.removeScope(path);
+    await this.refresh();
+  }
+  private async bindRemote(remote: string) {
+    await this.git.bindRemote(remote);
+    await this.refresh();
+  }
+  private async forgetRemoteToken(remote: string) {
+    const match = this.info?.remotes.find((item) => item.name === remote);
+    if (!match) return;
+    if (
+      !(await confirm(
+        this.app,
+        "Forget GitHub token",
+        `Forget the saved GitHub token for ${remote} (${this.repoLabel(match.url)})? You will need to enter credentials again for this remote.`,
+      )) ||
+      this.closed
+    )
+      return;
+    await this.plugin.unlockGitIfStored();
+    if (this.closed) return;
+    await this.git.forgetCredentials(remote);
+    this.auth.delete(remote);
+    await this.refresh();
+  }
+  private async removeRemote(remote: string) {
+    const match = this.info?.remotes.find((item) => item.name === remote);
+    if (!match) return;
+    if (
+      !(await confirm(
+        this.app,
+        "Remove Git remote",
+        `Remove the “${remote}” remote (${this.repoLabel(match.url)}) from this repository? Branch tracking and remote-tracking refs for it are removed; commits and vault files are kept.`,
+        true,
+      ))
+    )
+      return;
+    if (this.closed) return;
+    await this.plugin.unlockGitIfStored();
+    if (this.closed) return;
+    await this.git.removeRemote(remote);
+    this.auth.delete(remote);
+    await this.refresh();
+  }
+  private async addRemote() {
+    const info = this.info!;
+    const values = await form(
+      this.app,
+      "Add GitHub repository",
       [
         { key: "url", label: "GitHub HTTPS repository URL" },
         {
           key: "branch",
           label: "Remote branch",
-          value: this.info?.repo.upstream ?? this.info?.repo.branch ?? "",
+          value: info.repo.upstream ?? info.repo.branch ?? "",
         },
+        { key: "username", label: "GitHub username" },
+        { key: "token", label: "Personal access token", secret: true },
       ],
-      "Connect the current branch to a dedicated Remote Sync remote. The branch and its files stay in place.",
+      "Add a GitHub HTTPS remote, bind the current branch to it, and save its GitHub credentials encrypted with your Remote Sync credentials.",
     );
     if (!values || this.closed) return;
-    await this.git.configure(values.url!, values.branch!);
+    const token = values.token ?? "";
+    values.token = "";
+    const auth = validateGitAuth({ username: values.username, token });
+    await this.plugin.unlockGit();
+    if (this.closed) return;
+    const remote = await this.git.addRemote(values.url!, values.branch!, auth);
+    if (remote) this.auth.set(remote, auth);
     await this.refresh();
   }
   private async commit() {
+    const message = this.message;
+    if (!message.trim()) throw new Error("Enter a commit message.");
     const info = this.info!;
     const paths = info.changes
       .filter((row) => row.staged)
       .map((row) => row.path);
-    if (
-      !(await this.preview(
-        "Review Git commit",
-        `Commit these ${paths.length} staged files on ${info.repo.branch}?`,
-        paths,
-      ))
-    )
-      return;
-    const values = await form(this.app, "Create Git commit", [
-      { key: "message", label: "Commit message" },
-      { key: "name", label: "Git author name", value: this.author.name },
-      { key: "email", label: "Git author email", value: this.author.email },
-    ]);
-    if (!values || this.closed) return;
-    this.author = { name: values.name!.trim(), email: values.email!.trim() };
-    const oid = await this.git.commit(info, values.message!, this.author);
+    if (!paths.length) throw new Error("Stage files before committing.");
+    const known = await this.git.identity();
+    if (this.closed) return;
+    const author = { name: known.name, email: known.email };
+    if (!author.name || !author.email) {
+      const fields: Field[] = [];
+      if (!author.name)
+        fields.push({
+          key: "name",
+          label: "Git author name",
+          value: this.author.name,
+        });
+      if (!author.email)
+        fields.push({
+          key: "email",
+          label: "Git author email",
+          value: this.author.email,
+        });
+      const values = await form(
+        this.app,
+        "Git author details",
+        fields,
+        "Git does not have both author details configured. Enter the missing values.",
+      );
+      if (!values || this.closed) return;
+      author.name ||= values.name?.trim() ?? "";
+      author.email ||= values.email?.trim() ?? "";
+      if (!known.name) this.author.name = author.name;
+      if (!known.email) this.author.email = author.email;
+    }
+    const oid = await this.git.commit(info, message, author);
+    this.message = "";
     await this.refresh();
     this.feedback = `Created commit ${oid.slice(0, 10)}.`;
   }
@@ -264,14 +348,6 @@ export class GitModal extends Modal {
         this.feedback = "GitHub already has these commits.";
         return;
       }
-      if (
-        !(await this.preview(
-          "Review Git push",
-          `Send ${plan.commits.length} commits to ${plan.url} · ${plan.branch}. Git sends the outgoing branch history, which can include files outside your Git selection.`,
-          plan.commits.map((c) => `${c.oid.slice(0, 10)} · ${c.subject}`),
-        ))
-      )
-        return;
       await this.git.push(plan, auth);
       this.feedback = "Pushed the branch to GitHub.";
     }
@@ -285,14 +361,30 @@ export class GitModal extends Modal {
       });
     const list = el.createEl("ul", { cls: "remote-sync-git-list" });
     for (const commit of commits) {
-      const row = list.createEl("li", { cls: "remote-sync-git-entry" });
+      const pushed = commit.pushed;
+      const row = list.createEl("li", {
+        cls: `remote-sync-git-entry${pushed === undefined ? "" : pushed ? " is-pushed" : " is-unpushed"}`,
+        attr:
+          pushed === undefined
+            ? {}
+            : { title: pushed ? "Pushed to upstream" : "Waiting to push" },
+      });
       const details = row.createEl("details", {
         cls: "remote-sync-git-commit",
       });
       const summary = details.createEl("summary");
       setIcon(
-        summary.createSpan({ attr: { "aria-hidden": "true" } }),
-        "git-commit-horizontal",
+        summary.createSpan({
+          cls:
+            pushed === false
+              ? "remote-sync-git-commit-icon remote-sync-git-pending-icon"
+              : "remote-sync-git-commit-icon",
+          attr:
+            pushed === false
+              ? { "aria-label": "Waiting to push", title: "Waiting to push" }
+              : { "aria-hidden": "true" },
+        }),
+        pushed === false ? "arrow-up" : "git-commit-horizontal",
       );
       const detail = summary.createDiv();
       detail.createEl("strong", { text: commit.subject || "(No subject)" });
@@ -582,81 +674,77 @@ export class GitModal extends Modal {
         cls: "remote-sync-warning",
         text: `${info.outsideStaged} staged files are outside the Git selection. Unstage them in native Git or review your selection before committing.`,
       });
-    const search = el.createEl("input", {
-      type: "search",
-      attr: { "aria-label": "Filter Git paths", placeholder: "Filter" },
+    const message = el.createEl("input", {
+      type: "text",
+      cls: "remote-sync-git-message",
+      attr: { "aria-label": "Commit message", placeholder: "Commit message" },
     });
-    search.value = this.query;
+    message.value = this.message;
+    message.addEventListener("input", () => {
+      this.message = message.value;
+    });
     const results = el.createDiv({ cls: "remote-sync-git-results" });
-    const draw = () => {
-      results.empty();
-      const query = this.query.toLowerCase();
-      const staged = info.changes.filter((change) => change.staged);
-      const working = info.changes.filter(
-        (change) =>
-          (change.unstaged || change.untracked || change.conflict) &&
-          change.path.toLowerCase().includes(query),
-      );
-      for (const [label, rows, isStaged] of [
+    const staged = info.changes.filter((change) => change.staged);
+    const working = info.changes.filter(
+      (change) => change.unstaged || change.untracked || change.conflict,
+    );
+    const groups = (
+      [
         ["Staged changes", staged, true],
         ["Working tree", working, false],
-      ] as const) {
-        const group = results.createEl("details", {
-          cls: "remote-sync-git-file-group",
-        });
-        const groupKey = isStaged ? "staged" : "working";
-        group.open = this.groupsOpen[groupKey];
-        group.addEventListener("toggle", () => {
-          this.groupsOpen[groupKey] = group.open;
-        });
-        const heading = group.createEl("summary", { text: label });
-        heading.createSpan({
-          text: String(rows.length),
-          cls: "remote-sync-git-count",
-        });
-        const bulk = this.action(
-          heading,
-          isStaged ? "Unstage all files" : "Stage all matching files",
-          isStaged ? "minus" : "plus",
-          () => {
-            this.run(async () => {
-              let completed = 0;
-              try {
-                for (const change of rows) {
-                  await this.git.stage(change.path, !isStaged);
-                  completed++;
-                }
-              } catch (error) {
-                throw new Error(
-                  `${completed} of ${rows.length} files completed. ${error instanceof Error ? error.message : "Operation failed."}`,
-                );
-              } finally {
-                await this.refresh();
+      ] as const
+    ).filter(([, rows, isStaged]) => !isStaged || rows.length > 0);
+    for (const [label, rows, isStaged] of groups) {
+      const group = results.createEl("details", {
+        cls: "remote-sync-git-file-group",
+      });
+      const groupKey = isStaged ? "staged" : "working";
+      group.open = this.groupsOpen[groupKey];
+      group.addEventListener("toggle", () => {
+        this.groupsOpen[groupKey] = group.open;
+      });
+      const heading = group.createEl("summary", { text: label });
+      heading.createSpan({
+        text: String(rows.length),
+        cls: "remote-sync-git-count",
+      });
+      const bulk = this.action(
+        heading,
+        isStaged ? "Unstage all files" : "Stage all files",
+        isStaged ? "minus" : "plus",
+        () => {
+          this.run(async () => {
+            let completed = 0;
+            try {
+              for (const change of rows) {
+                await this.git.stage(change.path, !isStaged);
+                completed++;
               }
-            });
-          },
-          blocked || !rows.length,
-          true,
-        );
-        bulk.addEventListener("click", (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-        });
-        if (!rows.length)
-          group.createEl("p", {
-            text: "No matching changes.",
-            cls: "remote-sync-git-empty",
+            } catch (error) {
+              throw new Error(
+                `${completed} of ${rows.length} files completed. ${error instanceof Error ? error.message : "Operation failed."}`,
+              );
+            } finally {
+              await this.refresh();
+            }
           });
-        const list = group.createEl("ul", { cls: "remote-sync-git-list" });
-        for (const change of rows)
-          this.renderChange(list, change, isStaged, blocked);
-      }
-    };
-    search.addEventListener("input", () => {
-      this.query = search.value;
-      draw();
-    });
-    draw();
+        },
+        blocked || !rows.length,
+        true,
+      );
+      bulk.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      if (!rows.length)
+        group.createEl("p", {
+          text: "No changes.",
+          cls: "remote-sync-git-empty",
+        });
+      const list = group.createEl("ul", { cls: "remote-sync-git-list" });
+      for (const change of rows)
+        this.renderChange(list, change, isStaged, blocked);
+    }
   }
 
   private render(focusSection?: Section) {
@@ -676,18 +764,6 @@ export class GitModal extends Modal {
       this.running,
       true,
     );
-    if (this.auth)
-      this.action(
-        toolbar,
-        "Forget token",
-        "key-round",
-        () => {
-          this.auth = undefined;
-          this.render();
-        },
-        this.running,
-        true,
-      );
     if (this.error)
       el.createEl("p", {
         text: this.error,
@@ -743,42 +819,131 @@ export class GitModal extends Modal {
       repo.pending ||
       info.status.some((row) => row.conflict) ||
       this.interrupted;
-    const summary = el.createDiv({ cls: "remote-sync-git-summary" });
-    const branch = summary.createDiv({ cls: "remote-sync-git-branch" });
+    const location = el.createEl("section", {
+      cls: "remote-sync-locations remote-sync-git-locations",
+      attr: { "aria-label": "Git location" },
+    });
+    const selectors = location.createDiv({
+      cls: "remote-sync-git-selectors",
+    });
+    const localField = selectors.createDiv({
+      cls: "remote-sync-scope-field",
+    });
+    const scope = info.scope;
+    const activeLocal =
+      !scope.length || scope.includes("")
+        ? ""
+        : scope.length === 1
+          ? scope[0]!
+          : "__multiple__";
+    const localOptions = [
+      {
+        id: "",
+        title: "Entire vault (./)",
+        description: "All vault files and folders",
+        icon: "vault",
+      },
+      ...(activeLocal === "__multiple__"
+        ? [
+            {
+              id: "__multiple__",
+              title: `${scope.length} selected paths`,
+              description: scope.join(", "),
+              icon: "folder",
+            },
+          ]
+        : []),
+      ...(info.scopeChoices ?? []).map((path) => ({
+        id: path,
+        title: path,
+        description: "Vault path",
+        icon: "folder",
+      })),
+    ];
+    photoSelector(
+      localField,
+      localOptions,
+      activeLocal,
+      "Git local repository",
+      (path) => {
+        if (path === "__multiple__") return;
+        this.run(async () => {
+          await this.git.selectScope(path);
+          await this.refresh();
+        });
+      },
+      this.running,
+      {
+        heading: "Local Repository",
+        addLabel: "Add local",
+        onAdd: () => this.run(() => this.addLocalPath()),
+        onRemove: (path) => this.run(() => this.removeLocalPath(path)),
+        canRemove: (path) => path !== "" && path !== "__multiple__",
+      },
+    );
+    const remoteField = selectors.createDiv({
+      cls: "remote-sync-scope-field",
+    });
+    const remotes = info.remotes ?? [];
+    const activeRemote =
+      repo.remote && remotes.some((remote) => remote.name === repo.remote)
+        ? repo.remote
+        : "";
+    const author = info.identity?.name?.trim();
+    const remoteOptions = [
+      ...(activeRemote
+        ? []
+        : [
+            {
+              id: "",
+              title: "No GitHub repository",
+              description: "Select a repository to bind this branch",
+              icon: "cloud",
+            },
+          ]),
+      ...remotes.map((remote) => ({
+        id: remote.name,
+        title: this.repoLabel(remote.url),
+        description: author ? `${remote.name} · ${author}` : remote.name,
+        icon: "cloud",
+      })),
+    ];
+    photoSelector(
+      remoteField,
+      remoteOptions,
+      activeRemote,
+      "Git remote repository",
+      (remote) => {
+        if (!remote) return;
+        this.run(() => this.bindRemote(remote));
+      },
+      blocked,
+      {
+        heading: "Remote Repository",
+        addLabel: "Add repo",
+        onAdd: () => this.run(() => this.addRemote()),
+        onForget: (remote) => this.run(() => this.forgetRemoteToken(remote)),
+        canForget: (remote) =>
+          !!remote &&
+          (this.auth.has(remote) || info.savedCredentials.includes(remote)),
+        onRemove: (remote) => this.run(() => this.removeRemote(remote)),
+        canRemove: (remote) => remote !== "",
+      },
+    );
+    const branch = location.createDiv({
+      cls: "remote-sync-git-branch remote-sync-git-branch-line",
+    });
     setIcon(
       branch.createSpan({ attr: { "aria-hidden": "true" } }),
       "git-branch",
     );
-    branch.createEl("strong", { text: repo.branch ?? "Detached HEAD" });
-    branch.createSpan({
-      text: [
-        repo.head?.slice(0, 12) ?? "No commits",
-        info.remote,
-        repo.upstream,
-      ]
-        .filter(Boolean)
-        .join(" · "),
-      cls: "remote-sync-git-path",
+    const tracking =
+      repo.remote && repo.upstream
+        ? `${repo.remote}:${repo.upstream}`
+        : repo.upstream;
+    branch.createEl("strong", {
+      text: `${repo.branch ?? "Detached HEAD"} -> ${tracking ?? "no upstream"}`,
     });
-    this.action(
-      summary,
-      "Set GitHub upstream",
-      "link",
-      () => this.run(() => this.configureRemote()),
-      blocked,
-    );
-    const scope = info.scope.includes("")
-      ? "Entire vault"
-      : info.scope.length
-        ? `${info.scope.length} selected paths`
-        : "Choose paths";
-    this.action(
-      summary,
-      `Edit selection · ${scope}`,
-      "folder",
-      () => this.run(() => this.editScope()),
-      this.running,
-    );
     if (
       repo.pending ||
       info.status.some((row) => row.conflict) ||

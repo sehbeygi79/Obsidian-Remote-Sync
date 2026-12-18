@@ -1,5 +1,10 @@
 import { validateCredentials, type Credentials } from "./CredentialEncryption";
 import { randomId } from "../utils/hashing";
+import {
+  validateGitAuth,
+  validateGitCredentialRemote,
+} from "../git/credentials";
+import type { GitAuth } from "../git/types";
 
 export interface SavedAccount {
   id: string;
@@ -12,12 +17,16 @@ export interface RemoteProfile {
   folderId: string;
   folderName: string;
 }
+export interface StoredGitCredential extends GitAuth {
+  remote: string;
+}
 export interface RemoteConfiguration {
   version: 2;
   accounts: SavedAccount[];
   remotes: RemoteProfile[];
   activeRemoteId: string;
   activeAccountId: string;
+  gitCredentials: StoredGitCredential[];
 }
 export function emptyConfiguration(): RemoteConfiguration {
   return {
@@ -26,6 +35,7 @@ export function emptyConfiguration(): RemoteConfiguration {
     remotes: [],
     activeRemoteId: "",
     activeAccountId: "",
+    gitCredentials: [],
   };
 }
 export function migrateCredentials(
@@ -129,12 +139,42 @@ export function validateConfiguration(value: unknown): RemoteConfiguration {
       v.activeAccountId
   )
     throw new Error("Active remote does not belong to the active account");
+  const rawGitCredentials = (v as { gitCredentials?: unknown }).gitCredentials;
+  if (rawGitCredentials !== undefined && !Array.isArray(rawGitCredentials))
+    throw new Error("Invalid Git credentials");
+  if (rawGitCredentials && rawGitCredentials.length > 1000)
+    throw new Error("Invalid Git credentials");
+  const gitRemotes = new Set<string>();
+  const gitCredentials = (rawGitCredentials ?? []).map((value) => {
+    if (!value || typeof value !== "object")
+      throw new Error("Invalid Git credentials");
+    const item = value as {
+      remote?: unknown;
+      username?: unknown;
+      token?: unknown;
+    };
+    try {
+      const remote = validateGitCredentialRemote(item.remote);
+      if (gitRemotes.has(remote)) throw new Error("duplicate");
+      gitRemotes.add(remote);
+      return {
+        remote,
+        ...validateGitAuth({
+          username: typeof item.username === "string" ? item.username : "",
+          token: typeof item.token === "string" ? item.token : "",
+        }),
+      };
+    } catch {
+      throw new Error("Invalid Git credentials");
+    }
+  });
   return {
     version: 2,
     accounts,
     remotes,
     activeRemoteId: v.activeRemoteId,
     activeAccountId: v.activeAccountId,
+    gitCredentials,
   };
 }
 export function selectedCredentials(config: RemoteConfiguration): Credentials {

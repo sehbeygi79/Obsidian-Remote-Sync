@@ -165,7 +165,7 @@ export class MobileGit implements GitBackend {
       onAuth: () => ({ username: auth.username, password: auth.token }),
     };
   }
-  private async resolve(ref: string) {
+  async resolveRef(ref: string) {
     try {
       return await git.resolveRef({ ...this.args, ref });
     } catch (error) {
@@ -182,7 +182,7 @@ export class MobileGit implements GitBackend {
   async repo(): Promise<GitRepo> {
     const [branch, head, format] = await Promise.all([
       git.currentBranch({ ...this.args }),
-      this.resolve("HEAD"),
+      this.resolveRef("HEAD"),
       this.config("core.repositoryformatversion"),
     ]);
     if (format !== undefined && format !== "0")
@@ -371,6 +371,12 @@ export class MobileGit implements GitBackend {
   async materialize(branch: string) {
     await git.checkout({ ...this.args, ref: branch, force: true });
   }
+  async remotes() {
+    return (await git.listRemotes({ ...this.args })).map(({ remote, url }) => ({
+      name: remote,
+      url,
+    }));
+  }
   async remoteUrl(name: string, push = false) {
     return (
       (push ? await this.config(`remote.${name}.pushurl`) : undefined) ??
@@ -378,15 +384,63 @@ export class MobileGit implements GitBackend {
       null
     );
   }
-  async configureRemote(branch: string, url: string, upstream: string) {
-    const remote = "remote-sync-github";
+  async configureRemote(
+    branch: string,
+    remote: string,
+    url: string,
+    upstream: string,
+  ) {
     for (const [path, value] of [
       [`remote.${remote}.url`, url],
       [`remote.${remote}.fetch`, `+refs/heads/*:refs/remotes/${remote}/*`],
+    ] as const)
+      await git.setConfig({ ...this.args, path, value });
+    await this.bindRemote(branch, remote, upstream);
+  }
+  async bindRemote(branch: string, remote: string, upstream: string) {
+    for (const [path, value] of [
       [`branch.${branch}.remote`, remote],
       [`branch.${branch}.merge`, `refs/heads/${upstream}`],
     ] as const)
       await git.setConfig({ ...this.args, path, value });
+  }
+  async removeRemote(remote: string) {
+    const branches = await git.listBranches({ ...this.args });
+    for (const branch of branches)
+      if ((await this.config(`branch.${branch}.remote`)) === remote) {
+        await git.setConfig({
+          ...this.args,
+          path: `branch.${branch}.remote`,
+          value: undefined,
+        });
+        await git.setConfig({
+          ...this.args,
+          path: `branch.${branch}.merge`,
+          value: undefined,
+        });
+      }
+    const tracked = await git.listBranches({ ...this.args, remote });
+    for (const branch of tracked) {
+      try {
+        await git.deleteRef({
+          ...this.args,
+          ref: `refs/remotes/${remote}/${branch}`,
+        });
+      } catch (error) {
+        if (!(error instanceof git.Errors.NotFoundError)) throw error;
+      }
+    }
+    await git.deleteRemote({ ...this.args, remote });
+  }
+  async identity() {
+    const [name, email] = await Promise.all([
+      this.config("user.name"),
+      this.config("user.email"),
+    ]);
+    return {
+      name: typeof name === "string" ? name.trim() : "",
+      email: typeof email === "string" ? email.trim() : "",
+    };
   }
   async fetch(url: string, remote: string, branch: string, auth: GitAuth) {
     try {
@@ -423,6 +477,14 @@ export class MobileGit implements GitBackend {
       throw new Error(
         "GitHub rejected the push. Check branch protection or fetch and resolve divergence in native Git.",
       );
+  }
+  async updateRemoteRef(remote: string, branch: string, oid: string) {
+    await git.writeRef({
+      ...this.args,
+      ref: `refs/remotes/${remote}/${branch}`,
+      value: oid,
+      force: true,
+    });
   }
   async advance(repo: GitRepo, oid: string) {
     await git.checkout({

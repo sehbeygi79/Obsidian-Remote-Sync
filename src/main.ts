@@ -28,6 +28,11 @@ import { dismissNotifications, notify } from "./ui/Notifications";
 import { localRoot, ROOT } from "./utils/paths";
 import { IgnoreRules } from "./utils/IgnoreRules";
 import { isGitMetadata } from "./utils/gitPath";
+import {
+  LEGACY_GIT_CREDENTIALS_FILE,
+  migrateLegacyGitCredentials as migrateLegacyCredentials,
+} from "./git/credentials";
+import type { GitCredentialStore } from "./git/types";
 export default class RemoteSyncPlugin extends Plugin {
   credentials!: CredentialStore;
   state!: SyncStateStore;
@@ -150,6 +155,23 @@ export default class RemoteSyncPlugin extends Plugin {
     this.invalidateReviews();
     notify("Remote Sync: credentials locked");
   }
+  private async hasLegacyGitCredentials(): Promise<boolean> {
+    return this.app.vault.adapter.exists(
+      `${this.privateDirectory}/${LEGACY_GIT_CREDENTIALS_FILE}`,
+    );
+  }
+  private async migrateLegacyGitCredentials(): Promise<void> {
+    if (!this.credentials.unlocked) return;
+    await migrateLegacyCredentials(
+      this.app.vault.adapter,
+      `${this.privateDirectory}/${LEGACY_GIT_CREDENTIALS_FILE}`,
+      {
+        load: async (remote) => this.credentials.gitCredential(remote),
+        save: (remote, auth) =>
+          this.credentials.saveGitCredential(remote, auth),
+      },
+    );
+  }
   async unlock(): Promise<void> {
     if (this.disposed) throw new Error("Remote Sync unloaded");
     if (this.credentials.unlocked) return;
@@ -163,6 +185,61 @@ export default class RemoteSyncPlugin extends Plugin {
       input.passphrase = "";
     }
     this.clearAuth();
+    await this.migrateLegacyGitCredentials();
+  }
+  private async createEncryptionPassphrase(): Promise<void> {
+    const input = await form(
+      this.app,
+      "Create encryption passphrase",
+      [
+        {
+          key: "passphrase",
+          label: "New encryption passphrase (12+ characters)",
+          secret: true,
+        },
+        { key: "repeat", label: "Repeat passphrase", secret: true },
+      ],
+      "GitHub tokens are encrypted with this passphrase in the Remote Sync credential bundle. Keep it safe; it cannot be recovered.",
+    );
+    if (!input) throw new Error("Unlock cancelled");
+    try {
+      if (
+        input.passphrase !== input.repeat ||
+        (input.passphrase ?? "").length < 12
+      )
+        throw new Error(
+          "Passphrases must match and contain at least 12 characters",
+        );
+      await this.credentials.initialize(input.passphrase ?? "");
+    } finally {
+      input.passphrase = "";
+      input.repeat = "";
+    }
+    this.clearAuth();
+  }
+  async unlockGit(): Promise<void> {
+    if (this.disposed) throw new Error("Remote Sync unloaded");
+    if (this.credentials.envelope) await this.unlock();
+    else if (!this.credentials.unlocked)
+      await this.createEncryptionPassphrase();
+    await this.migrateLegacyGitCredentials();
+  }
+  async unlockGitIfStored(): Promise<void> {
+    if (this.disposed) throw new Error("Remote Sync unloaded");
+    if (this.credentials.unlocked) {
+      await this.migrateLegacyGitCredentials();
+      return;
+    }
+    if (this.credentials.envelope || (await this.hasLegacyGitCredentials()))
+      await this.unlockGit();
+  }
+  gitCredentialSource(): GitCredentialStore {
+    return {
+      list: () => this.credentials.gitCredentialRemotes(),
+      load: async (remote) => this.credentials.gitCredential(remote),
+      save: (remote, auth) => this.credentials.saveGitCredential(remote, auth),
+      forget: (remote) => this.credentials.forgetGitCredential(remote),
+    };
   }
   private clearAuth(): void {
     for (const manager of this.auth.values()) manager.lock();

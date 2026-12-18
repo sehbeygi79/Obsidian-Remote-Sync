@@ -192,7 +192,7 @@ export class NativeGit implements GitBackend {
   }
   async parent(oid: string) {
     const value = await this.read(["rev-list", "--parents", "-n", "1", oid]);
-    return value.split(" ")[1] ?? null;
+    return value.trim().split(/\s+/u)[1] ?? null;
   }
   async blob(oid: string, path: string) {
     return (await this.run(["cat-file", "blob", `${oid}:${path}`])).data;
@@ -234,6 +234,13 @@ export class NativeGit implements GitBackend {
         )
       ).code === 0
     );
+  }
+  async resolveRef(ref: string) {
+    const value = await this.read(
+      ["rev-parse", "--verify", "--quiet", ref],
+      [1, 128],
+    );
+    return value.trim() || null;
   }
   diff(path: string, staged: boolean) {
     return this.read([
@@ -306,6 +313,18 @@ export class NativeGit implements GitBackend {
   async materialize(branch: string) {
     await this.run(["checkout", "--force", branch, "--"]);
   }
+  async remotes() {
+    const names = (await this.read(["remote"]))
+      .split(/\r?\n/u)
+      .map((name) => name.trim())
+      .filter(Boolean);
+    const remotes = [];
+    for (const name of names) {
+      const url = await this.remoteUrl(name);
+      if (url) remotes.push({ name, url });
+    }
+    return remotes;
+  }
   async remoteUrl(name: string, push = false) {
     const result = await this.read(
       ["remote", "get-url", ...(push ? ["--push"] : []), "--", name],
@@ -313,8 +332,12 @@ export class NativeGit implements GitBackend {
     );
     return result.trim() || null;
   }
-  async configureRemote(branch: string, url: string, upstream: string) {
-    const remote = "remote-sync-github";
+  async configureRemote(
+    branch: string,
+    remote: string,
+    url: string,
+    upstream: string,
+  ) {
     await this.run(["config", "--local", `remote.${remote}.url`, url]);
     await this.run([
       "config",
@@ -322,6 +345,9 @@ export class NativeGit implements GitBackend {
       `remote.${remote}.fetch`,
       `+refs/heads/*:refs/remotes/${remote}/*`,
     ]);
+    await this.bindRemote(branch, remote, upstream);
+  }
+  async bindRemote(branch: string, remote: string, upstream: string) {
     await this.run(["config", "--local", `branch.${branch}.remote`, remote]);
     await this.run([
       "config",
@@ -329,6 +355,16 @@ export class NativeGit implements GitBackend {
       `branch.${branch}.merge`,
       `refs/heads/${upstream}`,
     ]);
+  }
+  async removeRemote(remote: string) {
+    await this.run(["remote", "remove", "--", remote]);
+  }
+  async identity() {
+    const [name, email] = await Promise.all([
+      this.read(["config", "--get", "user.name"], [1]),
+      this.read(["config", "--get", "user.email"], [1]),
+    ]);
+    return { name: name.trim(), email: email.trim() };
   }
   async fetch(url: string, remote: string, branch: string, auth: GitAuth) {
     const advertised = await this.run(
@@ -352,6 +388,9 @@ export class NativeGit implements GitBackend {
   }
   async push(url: string, branch: string, oid: string, auth: GitAuth) {
     await this.run(["push", "--", url, `${oid}:refs/heads/${branch}`], auth);
+  }
+  async updateRemoteRef(remote: string, branch: string, oid: string) {
+    await this.run(["update-ref", `refs/remotes/${remote}/${branch}`, oid]);
   }
   async advance(_repo: GitRepo, oid: string) {
     await this.run([

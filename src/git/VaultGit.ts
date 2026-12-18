@@ -4,7 +4,16 @@ import { contentHashes } from "../utils/hashing";
 import { isGitMetadata } from "../utils/gitPath";
 import { localRoot, relative } from "../utils/paths";
 import { NativeGit } from "./NativeGit";
-import type { GitAuth, GitBackend, GitChange, GitFile, GitRepo } from "./types";
+import { validateGitAuth } from "./credentials";
+import type {
+  GitAuth,
+  GitBackend,
+  GitChange,
+  GitCredentialStore,
+  GitFile,
+  GitRepo,
+} from "./types";
+export { validateGitAuth } from "./credentials";
 
 const MAX_OUTGOING = 200;
 const key = (path: string) => path.normalize("NFC").toLowerCase();
@@ -64,6 +73,7 @@ export class VaultGit {
   constructor(
     private vault: Vault,
     private privateDir: string,
+    private credentialStore: GitCredentialStore,
   ) {}
 
   private async backend(dir = ""): Promise<GitBackend> {
@@ -87,13 +97,44 @@ export class VaultGit {
   get scopeFile() {
     return `${this.privateDir}/git-scope.json`;
   }
+  get scopeChoicesFile() {
+    return `${this.privateDir}/git-scope-choices.json`;
+  }
 
-  async scope(): Promise<string[]> {
-    if (!(await this.adapter.exists(this.scopeFile))) return [];
-    const data: unknown = JSON.parse(await this.adapter.read(this.scopeFile));
+  private async readPaths(file: string, message: string): Promise<string[]> {
+    if (!(await this.adapter.exists(file))) return [];
+    const data: unknown = JSON.parse(await this.adapter.read(file));
     if (!Array.isArray(data) || !data.every((item) => typeof item === "string"))
-      throw new Error("Git path selection could not be read.");
-    return [...new Set(data.map((item: string) => this.scopePath(item)))];
+      throw new Error(message);
+    return data.map((item: string) => this.scopePath(item));
+  }
+  async loadCredentials(remote: string): Promise<GitAuth | null> {
+    const name = remoteName(remote);
+    return this.credentialStore.load(name);
+  }
+  async saveCredentials(remote: string, auth: GitAuth) {
+    const name = remoteName(remote);
+    const value = validateGitAuth(auth);
+    await this.credentialStore.save(name, value);
+  }
+  async forgetCredentials(remote: string) {
+    const name = remoteName(remote);
+    await this.credentialStore.forget(name);
+  }
+  async scope(): Promise<string[]> {
+    const paths = await this.readPaths(
+      this.scopeFile,
+      "Git path selection could not be read.",
+    );
+    return [...new Set(paths)];
+  }
+  async scopeChoices(): Promise<string[]> {
+    const saved = await this.readPaths(
+      this.scopeChoicesFile,
+      "Git path choices could not be read.",
+    );
+    const active = await this.scope();
+    return [...new Set([...saved, ...active].filter((path) => path !== ""))];
   }
   private scopePath(value: string) {
     const path = localRoot(value);
@@ -115,11 +156,46 @@ export class VaultGit {
     ];
     await this.adapter.write(this.scopeFile, JSON.stringify(paths));
   }
+  async selectScope(path: string) {
+    const target = this.scopePath(path);
+    const choices = await this.scopeChoices();
+    if (target && !choices.includes(target)) choices.push(target);
+    await this.adapter.write(this.scopeChoicesFile, JSON.stringify(choices));
+    await this.adapter.write(
+      this.scopeFile,
+      JSON.stringify(target ? [target] : []),
+    );
+  }
+  async removeScope(path: string) {
+    const target = this.scopePath(path);
+    if (!target)
+      throw new Error(
+        "The entire vault cannot be removed from Git path choices.",
+      );
+    const choices = await this.scopeChoices();
+    if (!choices.includes(target))
+      throw new Error(
+        "This Git path is no longer saved. Refresh and try again.",
+      );
+    await this.adapter.write(
+      this.scopeChoicesFile,
+      JSON.stringify(choices.filter((item) => item !== target)),
+    );
+    const active = await this.scope();
+    if (active.includes(target))
+      await this.adapter.write(
+        this.scopeFile,
+        JSON.stringify(active.filter((item) => item !== target)),
+      );
+  }
   private protected(path: string) {
     return isGitMetadata(path) || within(key(path), key(this.privateDir));
   }
   inScope(path: string, scope: string[]) {
-    return !this.protected(path) && scope.some((root) => within(path, root));
+    return (
+      !this.protected(path) &&
+      (!scope.length || scope.some((root) => within(path, root)))
+    );
   }
   async initialize() {
     if (await this.adapter.exists(".git"))
@@ -218,20 +294,46 @@ export class VaultGit {
   }
   async overview() {
     const scope = await this.scope();
+    const scopeChoices = await this.scopeChoices();
     const state = await this.state();
     const backend = await this.git();
     const tracked = await backend.tracked();
     const scoped = !scope.length || scope.includes("") ? [] : scope;
-    const history = state.repo.head
+    const upstreamRef =
+      state.repo.remote && state.repo.upstream
+        ? await backend.resolveRef(
+            `refs/remotes/${remoteName(state.repo.remote)}/${state.repo.upstream}`,
+          )
+        : null;
+    const rawHistory = state.repo.head
       ? await backend.history(30, state.repo.head, scoped)
       : [];
-    const remote =
-      state.repo.remote &&
-      (await backend.remoteUrl(remoteName(state.repo.remote)));
+    const history = [];
+    for (const commit of rawHistory)
+      history.push({
+        ...commit,
+        pushed: upstreamRef
+          ? await backend.ancestry(commit.oid, upstreamRef)
+          : false,
+      });
+    const remotes = (await backend.remotes())
+      .flatMap((remote) => {
+        try {
+          return [{ name: remote.name, url: githubUrl(remote.url) }];
+        } catch {
+          return [];
+        }
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const identity = await backend.identity();
+    const savedCredentials = [...this.credentialStore.list()].sort();
     return {
       ...state,
-      remote: remote ? this.displayUrl(remote) : null,
       scope,
+      scopeChoices,
+      savedCredentials,
+      remotes,
+      identity: { name: identity.name.trim(), email: identity.email.trim() },
       tracked: [...new Set(tracked)]
         .filter((path) => this.inScope(path, scope))
         .sort(),
@@ -243,13 +345,6 @@ export class VaultGit {
       ).length,
       history,
     };
-  }
-  private displayUrl(value: string) {
-    try {
-      return githubUrl(value);
-    } catch {
-      return "GitHub HTTPS configuration required";
-    }
   }
   async commitFiles(oid: string) {
     if (!/^[a-f0-9]{40,64}$/u.test(oid)) throw new Error("Invalid commit ID.");
@@ -337,10 +432,14 @@ export class VaultGit {
     if (staged) await backend.stage(path, !current);
     else await backend.unstage(path, state.repo.head);
   }
+  async identity() {
+    const value = await (await this.git()).identity();
+    return { name: value.name.trim(), email: value.email.trim() };
+  }
   async commit(
     previous: ViewState,
     message: string,
-    author: { name: string; email: string },
+    author: { name?: string; email?: string } = {},
   ) {
     const state = await this.fresh(previous);
     const scope = await this.scope();
@@ -349,15 +448,21 @@ export class VaultGit {
       throw new Error(
         "Commit requires staged files inside the Git selection. Review the staged files first.",
       );
+    const backend = await this.git();
+    const configured = await this.identity();
+    const resolved = {
+      name: (author.name ?? "").trim() || configured.name,
+      email: (author.email ?? "").trim() || configured.email,
+    };
     if (
       !message.trim() ||
-      !author.name.trim() ||
-      !/^[^\s<>@]+@[^\s<>@]+$/u.test(author.email) ||
-      /[\r\n\0<>]/u.test(author.name) ||
+      !resolved.name ||
+      !/^[^\s<>@]+@[^\s<>@]+$/u.test(resolved.email) ||
+      /[\r\n\0<>]/u.test(resolved.name) ||
       message.includes("\0")
     )
       throw new Error("Enter a commit message, author name and email address.");
-    return (await this.git()).commit(message, author);
+    return backend.commit(message, resolved);
   }
   async diff(path: string, staged: boolean) {
     relative(path);
@@ -397,16 +502,59 @@ export class VaultGit {
       afterLabel: staged ? "Staged" : "Vault",
     };
   }
-  async configure(url: string, target: string) {
+  async bindRemote(remote: string, upstream = "") {
     const state = await this.state();
     const branch = this.requireWritable(state);
-    await (
-      await this.git()
-    ).configureRemote(
+    const name = remoteName(remote);
+    const backend = await this.git();
+    const configured = await backend.remotes();
+    const match = configured.find((item) => item.name === name);
+    if (!match)
+      throw new Error(
+        "This Git remote is no longer configured. Refresh and try again.",
+      );
+    const url = githubUrl(match.url);
+    const destination = await backend.remoteUrl(name, true);
+    if (
+      !destination ||
+      githubUrl(destination).toLowerCase() !== url.toLowerCase()
+    )
+      throw new Error(
+        "Use the same GitHub HTTPS repository for fetch and push.",
+      );
+    await backend.bindRemote(
       branch,
-      githubUrl(url),
-      branchName(target.trim() || branch),
+      name,
+      branchName(upstream.trim() || state.repo.upstream || branch),
     );
+  }
+  async addRemote(url: string, upstream = "", auth?: GitAuth) {
+    const state = await this.state();
+    const branch = this.requireWritable(state);
+    const normalized = githubUrl(url);
+    const target = branchName(upstream.trim() || branch);
+    const credentials = auth ? validateGitAuth(auth) : null;
+    const backend = await this.git();
+    const names = new Set((await backend.remotes()).map((item) => item.name));
+    let name = "remote-sync-github";
+    for (let suffix = 2; names.has(name); suffix++)
+      name = `remote-sync-github-${suffix}`;
+    await backend.configureRemote(branch, name, normalized, target);
+    if (credentials) await this.saveCredentials(name, credentials);
+    return name;
+  }
+  async removeRemote(remote: string) {
+    const state = await this.state();
+    this.requireWritable(state);
+    const name = remoteName(remote);
+    const backend = await this.git();
+    const configured = await backend.remotes();
+    if (!configured.some((item) => item.name === name))
+      throw new Error(
+        "This Git remote is no longer configured. Refresh and try again.",
+      );
+    await backend.removeRemote(name);
+    await this.forgetCredentials(name);
   }
   private async upstream(state: ViewState, pushing = false) {
     if (!state.repo.remote || !state.repo.upstream)
@@ -631,10 +779,12 @@ export class VaultGit {
   }
   async push(plan: PushPlan, auth: GitAuth) {
     const state = await this.fresh(plan.state);
-    const { url, branch } = await this.upstream(state, true);
+    const { url, remote, branch } = await this.upstream(state, true);
     if (url !== plan.url || branch !== plan.branch)
       throw new Error("The GitHub destination changed. Review the push again.");
-    await (await this.git()).push(url, branch, state.repo.head!, auth);
+    const backend = await this.git();
+    await backend.push(url, branch, state.repo.head!, auth);
+    await backend.updateRemoteRef(remote, branch, state.repo.head!);
   }
   async setup(
     url: string,

@@ -1952,19 +1952,58 @@
   grid-row: 1 / span 2;
 }
 .remote-sync-git-toolbar,
-.remote-sync-git-summary,
 .remote-sync-git-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
-.remote-sync-git-summary,
 .remote-sync-git-setup {
   padding: 8px 10px;
   border: 1px solid var(--background-modifier-border);
   border-radius: 8px;
   background: var(--background-secondary);
+}
+.remote-sync-git-locations {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+}
+.remote-sync-git-selectors {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.remote-sync-git-locations .remote-sync-photo-selector {
+  position: relative;
+  overflow: visible;
+  margin: 0;
+  border-radius: 8px;
+}
+.remote-sync-git-locations .remote-sync-photo-selector[open] {
+  z-index: 21;
+}
+.remote-sync-git-locations .remote-sync-photo-selector > summary {
+  gap: 8px;
+  padding: 8px 10px;
+}
+.remote-sync-git-locations .remote-sync-selector-identity {
+  gap: 8px;
+}
+.remote-sync-git-locations .remote-sync-selector-menu {
+  position: absolute;
+  z-index: 20;
+  inset-inline: 0;
+  top: calc(100% + 5px);
+  max-height: min(240px, 32vh);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 20%);
+}
+.remote-sync-git-branch-line {
+  flex: initial;
+  padding-top: 2px;
 }
 .remote-sync-git-setup .setting-item,
 .remote-sync-git-setup .setting-item-control {
@@ -2081,7 +2120,7 @@
 .remote-sync-git-panel-scroll[hidden] {
   display: none;
 }
-.remote-sync-git input[type="search"] {
+.remote-sync-git .remote-sync-git-message {
   margin-block: 8px;
   width: 100%;
 }
@@ -2089,7 +2128,7 @@
 .remote-sync-git-file-group summary {
   margin: 0;
   padding: 6px 4px;
-  font-size: var(--font-ui-small);
+  font-size: var(--font-ui-medium);
   font-weight: 600;
 }
 .remote-sync-git-count {
@@ -2145,16 +2184,42 @@
 }
 .remote-sync-git-file-state {
   flex-shrink: 0;
+  font-size: var(--font-ui-small);
+  font-weight: 700;
+  line-height: 1.2;
 }
-.remote-sync-git-file-state.is-untracked {
-  color: var(--color-green);
+.remote-sync-git-file-state.is-untracked,
+.remote-sync-git-file-state.is-a,
+.remote-sync-git-file-state.is-u {
+  color: #5ea078;
 }
-.remote-sync-git-file-state.is-conflict {
+.remote-sync-git-file-state.is-m {
+  color: #b19975;
+}
+.remote-sync-git-file-state.is-conflict,
+.remote-sync-git-file-state.is-d {
   color: var(--color-red);
 }
 .remote-sync-git-entry {
+  --remote-sync-git-commit-tone: var(--text-normal);
   padding: 7px 4px;
+  padding-inline-start: 8px;
+  border-inline-start: 3px solid var(--remote-sync-git-commit-tone);
   overflow-wrap: anywhere;
+}
+.remote-sync-git-entry.is-pushed {
+  --remote-sync-git-commit-tone: var(--color-green, #4eae84);
+}
+.remote-sync-git-entry.is-unpushed {
+  --remote-sync-git-commit-tone: var(--text-normal);
+}
+.remote-sync-git-commit-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--remote-sync-git-commit-tone);
+}
+.remote-sync-git-entry .remote-sync-git-commit summary strong {
+  color: var(--remote-sync-git-commit-tone);
 }
 .remote-sync-git-entry > span {
   color: var(--text-accent);
@@ -2176,16 +2241,6 @@
   background: var(--interactive-accent);
   color: var(--text-on-accent, white);
 }
-.remote-sync-git-file-state.is-a,
-.remote-sync-git-file-state.is-u {
-  color: var(--color-green);
-}
-.remote-sync-git-file-state.is-m {
-  color: var(--color-orange);
-}
-.remote-sync-git-file-state.is-d {
-  color: var(--color-red);
-}
 .remote-sync-git-commit {
   width: 100%;
 }
@@ -2194,6 +2249,10 @@
   align-items: center;
   gap: 8px;
   cursor: pointer;
+}
+.remote-sync-git-commit summary > div {
+  flex: 1;
+  min-width: 0;
 }
 .remote-sync-git-commit-files {
   padding: 6px 0 0 24px;
@@ -2256,6 +2315,28 @@
   display: inline-flex;
   float: inline-end;
   margin: -4px 4px;
+}
+.remote-sync-git-file-group > summary .remote-sync-git-icon-button,
+.remote-sync-git-file .remote-sync-git-icon-button {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 120ms ease,
+    visibility 120ms ease;
+}
+.remote-sync-git-file-group > summary:hover .remote-sync-git-icon-button,
+.remote-sync-git-file-group > summary:focus-within .remote-sync-git-icon-button,
+.remote-sync-git-file:hover .remote-sync-git-icon-button,
+.remote-sync-git-file:focus-within .remote-sync-git-icon-button {
+  opacity: 1;
+  visibility: visible;
+}
+@media (hover: none) {
+  .remote-sync-git-file-group > summary .remote-sync-git-icon-button,
+  .remote-sync-git-file .remote-sync-git-icon-button {
+    opacity: 1;
+    visibility: visible;
+  }
 }
 .remote-sync-git-commit-link {
   border: 0;

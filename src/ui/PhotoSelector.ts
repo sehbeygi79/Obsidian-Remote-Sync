@@ -14,6 +14,8 @@ export interface PhotoSelectorActions {
   onAdd?: () => void;
   addLabel?: string;
   onAuthorize?: (id: string) => void;
+  onForget?: (id: string) => void;
+  canForget?: (id: string) => boolean;
   onRemove?: (id: string) => void;
   canRemove?: (id: string) => boolean;
   onRename?: (id: string) => void;
@@ -186,6 +188,10 @@ export function photoSelector(
     if (actions.onAuthorize)
       iconButton(row, "key-round", `Authorize · ${option.title}`, () =>
         actions.onAuthorize?.(option.id),
+      );
+    if (actions.onForget && (actions.canForget?.(option.id) ?? true))
+      iconButton(row, "key-round", `Forget token · ${option.title}`, () =>
+        actions.onForget?.(option.id),
       );
     if (actions.onRename)
       iconButton(row, "pencil", `Rename ${option.title}`, () =>

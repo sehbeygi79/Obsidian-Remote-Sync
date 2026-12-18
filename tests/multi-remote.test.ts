@@ -66,7 +66,7 @@ function plugin(store: CredentialStore) {
   const plugin = new RemoteSyncPlugin({} as App, {
     id: "obsidian-remote-sync",
     name: "Remote Sync",
-    version: "2.0.0",
+    version: "2.1.0",
     minAppVersion: "1.8.7",
     description: "",
     author: "",

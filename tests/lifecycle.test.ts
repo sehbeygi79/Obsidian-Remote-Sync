@@ -16,11 +16,14 @@ function fixture() {
     write: vi.fn(async (p: string, v: string) => {
       data.set(p, v);
     }),
+    remove: vi.fn(async (p: string) => {
+      data.delete(p);
+    }),
   };
   const plugin = new RemoteSyncPlugin({} as App, {
     id: "obsidian-remote-sync",
     name: "Remote Sync",
-    version: "2.0.0",
+    version: "2.1.0",
     minAppVersion: "1.8.7",
     description: "",
     author: "",
@@ -414,6 +417,94 @@ it("keeps first-scan equality and old baselines compatible with MD5-only Drive m
   };
   expect((await f.plugin.scan()).changes[0]!.classification).toBe(
     "Synchronized",
+  );
+  f.plugin.onunload();
+});
+
+it("creates an encrypted Git credential bundle and requires unlock after locking", async () => {
+  const f = fixture();
+  await f.plugin.onload();
+  const passphrase = "git encryption passphrase";
+  const unlocking = f.plugin.unlockGit();
+  await vi.waitFor(() => expect(Modal.opened.length).toBeGreaterThan(0));
+  let modal = Modal.opened.at(-1)!;
+  const create = modal.contentEl.all((el) => el.tag === "input");
+  create[0]!.value = passphrase;
+  create[1]!.value = passphrase;
+  modal.contentEl.querySelector("form")!.listeners.submit!({
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+  });
+  await unlocking;
+  expect(f.plugin.credentials.unlocked).toBe(true);
+  expect(f.plugin.credentials.accounts).toEqual([]);
+  const auth = { username: "octo", token: "github-secret-token" };
+  await f.plugin.gitCredentialSource().save("origin", auth);
+  expect(await f.plugin.gitCredentialSource().load("origin")).toEqual(auth);
+  expect(JSON.stringify(f.plugin.credentials.envelope)).not.toContain(
+    auth.token,
+  );
+  f.plugin.lock();
+  expect(f.plugin.credentials.unlocked).toBe(false);
+  const before = Modal.opened.length;
+  const reopening = f.plugin.unlockGit();
+  await vi.waitFor(() => expect(Modal.opened.length).toBeGreaterThan(before));
+  modal = Modal.opened.at(-1)!;
+  modal.contentEl.all((el) => el.tag === "input")[0]!.value = passphrase;
+  modal.contentEl.querySelector("form")!.listeners.submit!({
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+  });
+  await reopening;
+  expect(await f.plugin.gitCredentialSource().load("origin")).toEqual(auth);
+  f.plugin.onunload();
+});
+
+it("migrates legacy plaintext Git credentials on unlock and removes the file", async () => {
+  const f = fixture();
+  await f.plugin.onload();
+  const passphrase = "a long passphrase";
+  await f.plugin.credentials.install(
+    {
+      version: 1,
+      clientType: "desktop",
+      clientId: "desktop.apps.googleusercontent.com",
+      clientSecret: "secret",
+      refreshToken: "refresh",
+      scopes: ["https://www.googleapis.com/auth/drive"],
+      accountId: "account",
+      accountEmail: "user@test",
+      folderId: "folder",
+      folderName: "Remote",
+    },
+    passphrase,
+  );
+  const legacy = `${f.plugin.privateDirectory}/git-credentials.json`;
+  f.data.set(
+    legacy,
+    JSON.stringify({
+      version: 1,
+      remotes: [{ remote: "origin", username: "octo", token: "legacy-secret" }],
+    }),
+  );
+  f.plugin.lock();
+  const before = Modal.opened.length;
+  const unlocking = f.plugin.unlock();
+  await vi.waitFor(() => expect(Modal.opened.length).toBeGreaterThan(before));
+  const modal = Modal.opened.at(-1)!;
+  modal.contentEl.all((el) => el.tag === "input")[0]!.value = passphrase;
+  modal.contentEl.querySelector("form")!.listeners.submit!({
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+  });
+  await unlocking;
+  expect(f.data.has(legacy)).toBe(false);
+  expect(await f.plugin.gitCredentialSource().load("origin")).toEqual({
+    username: "octo",
+    token: "legacy-secret",
+  });
+  expect(JSON.stringify(f.plugin.credentials.envelope)).not.toContain(
+    "legacy-secret",
   );
   f.plugin.onunload();
 });

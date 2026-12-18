@@ -3,7 +3,13 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { requestUrl, type DataAdapter, type Vault } from "obsidian";
+import {
+  FileSystemAdapter,
+  Platform,
+  requestUrl,
+  type DataAdapter,
+  type Vault,
+} from "obsidian";
 import { NativeGit } from "../src/git/NativeGit";
 import { MobileGit } from "../src/git/MobileGit";
 import { VaultGit } from "../src/git/VaultGit";
@@ -153,10 +159,27 @@ describe("Git interoperates with a native vault repository", () => {
     vi.mocked(requestUrl).mockReset();
     await fs.rm(root, { recursive: true, force: true });
   });
-  function service() {
+  function credentials() {
+    const values = new Map<string, { username: string; token: string }>();
+    return {
+      list: () => [...values.keys()].sort((a, b) => a.localeCompare(b)),
+      load: async (remote: string) => values.get(remote) ?? null,
+      save: async (
+        remote: string,
+        auth: { username: string; token: string },
+      ) => {
+        values.set(remote, auth);
+      },
+      forget: async (remote: string) => {
+        values.delete(remote);
+      },
+    };
+  }
+  function service(store = credentials()) {
     return new VaultGit(
       { adapter: adapter(mobile), configDir: ".obsidian" } as Vault,
       privateDir,
+      store,
     );
   }
 
@@ -174,6 +197,7 @@ describe("Git interoperates with a native vault repository", () => {
     expect(git(mobile, "rev-parse", "HEAD")).toBe(
       git(desktop, "rev-parse", "HEAD"),
     );
+    expect((await vault.overview()).history[0]?.pushed).toBe(true);
     await vault.saveScope("note.md");
     await fs.writeFile(join(mobile, "note.md"), "android\n");
     await vault.stage("note.md", true);
@@ -181,10 +205,18 @@ describe("Git interoperates with a native vault repository", () => {
     const reviewed = await vault.overview();
     const oid = await vault.commit(reviewed, "Edit on Android", author);
     expect(git(mobile, "show", `${oid}:note.md`)).toBe("android");
+    expect((await vault.overview()).history[0]).toMatchObject({
+      oid,
+      pushed: false,
+    });
     const push = await vault.planPush(auth);
     expect(push?.commits.map((commit) => commit.oid)).toEqual([oid]);
     await vault.push(push!, auth);
     expect(git(bare, "rev-parse", "refs/heads/main")).toBe(oid);
+    expect((await vault.overview()).history[0]).toMatchObject({
+      oid,
+      pushed: true,
+    });
 
     git(desktop, "pull", "--ff-only", bare, "main");
     await fs.writeFile(join(desktop, "note.md"), "desktop\n");
@@ -298,5 +330,257 @@ describe("Git interoperates with a native vault repository", () => {
       staged: false,
       unstaged: true,
     });
+  });
+  it("loads desktop commit files and diffs against the first parent", async () => {
+    const rootCommit = git(desktop, "rev-parse", "HEAD");
+    await fs.writeFile(join(desktop, "note.md"), "changed\n");
+    git(desktop, "commit", "-am", "Change note");
+    const commit = git(desktop, "rev-parse", "HEAD");
+    const native = new NativeGit(desktop, join(desktop, "disabled-hooks"));
+    expect(await native.parent(rootCommit)).toBeNull();
+    expect(await native.parent(commit)).toBe(rootCommit);
+    const desktopAdapter = adapter(desktop);
+    Object.setPrototypeOf(desktopAdapter, FileSystemAdapter.prototype);
+    Object.assign(desktopAdapter, { getBasePath: () => desktop });
+    const previous = Platform.isDesktopApp;
+    Platform.isDesktopApp = true;
+    try {
+      const vault = new VaultGit(
+        { adapter: desktopAdapter, configDir: ".obsidian" } as Vault,
+        privateDir,
+        credentials(),
+      );
+      expect(await vault.commitFiles(commit)).toEqual([
+        { path: "note.md", code: "M" },
+      ]);
+      expect(await vault.commitDiff(commit, "note.md")).toMatchObject({
+        before: "original\n",
+        after: "changed\n",
+      });
+    } finally {
+      Platform.isDesktopApp = previous;
+    }
+  });
+  it("borrows the configured Git author only when one is needed", async () => {
+    const vault = service();
+    await vault.setup(url, "", auth, "attach", async () => true);
+    await vault.saveScope("note.md");
+    await fs.writeFile(join(mobile, "note.md"), "configured author\n");
+    await vault.stage("note.md", true);
+    expect(await vault.identity()).toEqual({ name: "", email: "" });
+    await expect(
+      vault.commit(await vault.overview(), "Missing author"),
+    ).rejects.toThrow(/author name and email/u);
+    git(mobile, "config", "--local", "user.name", "Terminal User");
+    git(mobile, "config", "--local", "user.email", "terminal@example.test");
+    expect(await vault.identity()).toEqual({
+      name: "Terminal User",
+      email: "terminal@example.test",
+    });
+    expect((await vault.overview()).identity).toEqual({
+      name: "Terminal User",
+      email: "terminal@example.test",
+    });
+    const oid = await vault.commit(await vault.overview(), "Configured author");
+    expect(git(mobile, "log", "-1", "--format=%an <%ae>")).toBe(
+      "Terminal User <terminal@example.test>",
+    );
+    expect(git(mobile, "rev-parse", "HEAD")).toBe(oid);
+  });
+  it("lists, adds and binds GitHub HTTPS remotes from repository configuration", async () => {
+    const vault = service();
+    await vault.setup(url, "", auth, "attach", async () => true);
+    expect((await vault.overview()).remotes).toEqual([{ name: "origin", url }]);
+    await expect(
+      vault.addRemote("git@github.com:example/other.git"),
+    ).rejects.toThrow(/GitHub HTTPS URL/u);
+    expect(await vault.addRemote("https://github.com/example/other")).toBe(
+      "remote-sync-github",
+    );
+    expect(await vault.addRemote("https://github.com/example/third.git")).toBe(
+      "remote-sync-github-2",
+    );
+    const overview = await vault.overview();
+    expect(overview.repo.remote).toBe("remote-sync-github-2");
+    expect(overview.repo.upstream).toBe("main");
+    expect(overview.remotes.map((remote) => remote.name)).toEqual([
+      "origin",
+      "remote-sync-github",
+      "remote-sync-github-2",
+    ]);
+    await vault.removeRemote("remote-sync-github-2");
+    const afterRemove = await vault.overview();
+    expect(afterRemove.remotes.map((remote) => remote.name)).toEqual([
+      "origin",
+      "remote-sync-github",
+    ]);
+    expect(afterRemove.repo).toMatchObject({ remote: null, upstream: null });
+    git(
+      mobile,
+      "config",
+      "--local",
+      "remote.origin.pushurl",
+      "git@github.com:example/other.git",
+    );
+    await expect(vault.bindRemote("origin")).rejects.toThrow(
+      /GitHub HTTPS URL/u,
+    );
+    git(mobile, "config", "--local", "--unset", "remote.origin.pushurl");
+    await vault.bindRemote("origin");
+    expect((await vault.overview()).repo).toMatchObject({
+      remote: "origin",
+      upstream: "main",
+    });
+  });
+  it("keeps saved Git path choices when switching the active selection", async () => {
+    const vault = service();
+    await vault.setup(url, "", auth, "attach", async () => true);
+    await vault.selectScope("Notes/");
+    expect(await vault.overview()).toMatchObject({
+      scope: ["Notes"],
+      scopeChoices: ["Notes"],
+    });
+    await vault.selectScope("Projects/Plan.md");
+    expect(await vault.overview()).toMatchObject({
+      scope: ["Projects/Plan.md"],
+      scopeChoices: ["Notes", "Projects/Plan.md"],
+    });
+    await vault.selectScope("");
+    expect(await vault.overview()).toMatchObject({
+      scope: [],
+      scopeChoices: ["Notes", "Projects/Plan.md"],
+    });
+    await vault.removeScope("Notes");
+    expect(await vault.overview()).toMatchObject({
+      scope: [],
+      scopeChoices: ["Projects/Plan.md"],
+    });
+    await vault.selectScope("Notes");
+    await vault.removeScope("Notes");
+    expect(await vault.overview()).toMatchObject({
+      scope: [],
+      scopeChoices: ["Projects/Plan.md"],
+    });
+    await vault.removeScope("Projects/Plan.md");
+    expect(await vault.overview()).toMatchObject({
+      scope: [],
+      scopeChoices: [],
+    });
+    await expect(vault.removeScope("./")).rejects.toThrow(
+      /entire vault cannot be removed/u,
+    );
+  });
+  it("treats the entire vault as the whole Git selection across path switches", async () => {
+    const vault = service();
+    await vault.setup(url, "", auth, "attach", async () => true);
+    await fs.mkdir(join(mobile, "new_folder"));
+    await fs.writeFile(join(mobile, "new_folder", "new2.md"), "new note\n");
+    await fs.writeFile(join(mobile, "note.md"), "changed\n");
+    await vault.selectScope("new_folder/");
+    expect(await vault.overview()).toMatchObject({
+      scope: ["new_folder"],
+      scopeChoices: ["new_folder"],
+      tracked: [],
+      changes: [
+        {
+          path: "new_folder/new2.md",
+          untracked: true,
+          staged: false,
+          unstaged: false,
+        },
+      ],
+    });
+    await vault.stage("new_folder/new2.md", true);
+    expect((await vault.overview()).changes).toMatchObject([
+      { path: "new_folder/new2.md", staged: true, unstaged: false },
+    ]);
+    await vault.stage("new_folder/new2.md", false);
+    expect((await vault.overview()).changes).toMatchObject([
+      { path: "new_folder/new2.md", untracked: true, staged: false },
+    ]);
+    await vault.selectScope("./");
+    expect(await vault.overview()).toMatchObject({
+      scope: [],
+      scopeChoices: ["new_folder"],
+      tracked: ["note.md"],
+      changes: [
+        { path: "new_folder/new2.md", untracked: true, staged: false },
+        { path: "note.md", staged: false, unstaged: true },
+      ],
+    });
+    await vault.stage("note.md", true);
+    expect((await vault.overview()).changes).toMatchObject([
+      { path: "new_folder/new2.md", untracked: true, staged: false },
+      { path: "note.md", staged: true, unstaged: false },
+    ]);
+  });
+  it("stores GitHub credentials per remote and removes them with the remote", async () => {
+    const store = credentials();
+    const vault = service(store);
+    await vault.setup(url, "", auth, "attach", async () => true);
+    expect(await vault.loadCredentials("origin")).toBeNull();
+    await vault.saveCredentials("origin", auth);
+    expect(await service(store).loadCredentials("origin")).toEqual(auth);
+    expect((await vault.overview()).savedCredentials).toEqual(["origin"]);
+    const added = await vault.addRemote(
+      "https://github.com/example/other.git",
+      "main",
+      { username: "other", token: "other-token" },
+    );
+    expect(await vault.loadCredentials(added)).toEqual({
+      username: "other",
+      token: "other-token",
+    });
+    expect((await vault.overview()).savedCredentials).toEqual([
+      "origin",
+      added,
+    ]);
+    await vault.removeRemote(added);
+    expect(await vault.loadCredentials(added)).toBeNull();
+    expect((await vault.overview()).savedCredentials).toEqual(["origin"]);
+    await vault.forgetCredentials("origin");
+    expect(await vault.loadCredentials("origin")).toBeNull();
+    expect((await vault.overview()).savedCredentials).toEqual([]);
+    await expect(
+      vault.saveCredentials("origin", { username: "bad name", token: "x" }),
+    ).rejects.toThrow(/GitHub username/u);
+    await expect(
+      vault.addRemote("https://github.com/example/third.git", "main", {
+        username: "valid",
+        token: "bad token",
+      }),
+    ).rejects.toThrow(/personal access token/u);
+  });
+  it("reads native Git identity and updates remote-tracking refs on desktop", async () => {
+    const native = new NativeGit(desktop, join(desktop, "disabled-hooks"));
+    const android = new MobileGit(adapter(desktop), "");
+    expect(await android.identity()).toEqual({ name: "", email: "" });
+    git(desktop, "config", "--local", "user.name", "Native User");
+    git(desktop, "config", "--local", "user.email", "native@example.test");
+    git(desktop, "remote", "add", "origin", url);
+    expect(await native.identity()).toEqual({
+      name: "Native User",
+      email: "native@example.test",
+    });
+    expect(await android.identity()).toEqual({
+      name: "Native User",
+      email: "native@example.test",
+    });
+    expect(await native.remotes()).toEqual([{ name: "origin", url }]);
+    const head = (await native.repo()).head!;
+    expect(await native.resolveRef("refs/remotes/origin/main")).toBeNull();
+    expect(await android.resolveRef("refs/remotes/origin/main")).toBeNull();
+    await android.bindRemote("main", "origin", "main");
+    await android.updateRemoteRef("origin", "main", head);
+    expect(await native.resolveRef("refs/remotes/origin/main")).toBe(head);
+    expect(await android.resolveRef("refs/remotes/origin/main")).toBe(head);
+    git(desktop, "remote", "add", "upstream", url);
+    await native.removeRemote("upstream");
+    expect(await native.remotes()).toEqual([{ name: "origin", url }]);
+    await android.removeRemote("origin");
+    expect(await native.remotes()).toEqual([]);
+    expect((await native.repo()).remote).toBeNull();
+    expect((await native.repo()).upstream).toBeNull();
+    expect(await android.resolveRef("refs/remotes/origin/main")).toBeNull();
   });
 });

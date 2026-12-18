@@ -2,6 +2,12 @@ export interface GitAuth {
   username: string;
   token: string;
 }
+export interface GitCredentialStore {
+  list(): string[];
+  load(remote: string): Promise<GitAuth | null>;
+  save(remote: string, auth: GitAuth): Promise<void>;
+  forget(remote: string): Promise<void>;
+}
 export interface GitFile {
   path: string;
   oid: string;
@@ -28,6 +34,15 @@ export interface GitCommit {
   subject: string;
   author: string;
   timestamp: number;
+  pushed?: boolean;
+}
+export interface GitRemote {
+  name: string;
+  url: string;
+}
+export interface GitIdentity {
+  name: string;
+  email: string;
 }
 export interface GitBackend {
   repo(): Promise<GitRepo>;
@@ -44,10 +59,20 @@ export interface GitBackend {
     since?: string,
   ): Promise<GitCommit[]>;
   ancestry(ancestor: string, descendant: string): Promise<boolean>;
+  resolveRef(ref: string): Promise<string | null>;
   diff(path: string, staged: boolean): Promise<string | null>;
   indexBlob?(path: string): Promise<Uint8Array | null>;
+  remotes(): Promise<GitRemote[]>;
   remoteUrl(name: string, push?: boolean): Promise<string | null>;
-  configureRemote(branch: string, url: string, upstream: string): Promise<void>;
+  configureRemote(
+    branch: string,
+    remote: string,
+    url: string,
+    upstream: string,
+  ): Promise<void>;
+  bindRemote(branch: string, remote: string, upstream: string): Promise<void>;
+  removeRemote(remote: string): Promise<void>;
+  identity(): Promise<GitIdentity>;
   stage(path: string, deleted: boolean): Promise<void>;
   unstage(path: string, head: string | null): Promise<void>;
   commit(
@@ -65,5 +90,6 @@ export interface GitBackend {
     auth: GitAuth,
   ): Promise<string | null>;
   push(url: string, branch: string, oid: string, auth: GitAuth): Promise<void>;
+  updateRemoteRef(remote: string, branch: string, oid: string): Promise<void>;
   advance(repo: GitRepo, oid: string): Promise<void>;
 }
