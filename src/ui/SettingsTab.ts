@@ -6,7 +6,7 @@ import { HistoryModal } from "./HistoryModal";
 import { notify } from "./Notifications";
 import { pageHeader } from "./PageHeader";
 import { photoSelector } from "./PhotoSelector";
-import { timeRemaining } from "./TokenStatus";
+import { timeRemaining, tokenExpiredMessage } from "./TokenStatus";
 import { syncCommits } from "./HistoryGroups";
 import {
   concurrentTransfers,
@@ -115,8 +115,40 @@ export class RemoteSyncSettings extends PluginSettingTab {
       ) ??
       accounts[0];
     const newRemoteAccountRef = viewedAccount?.id;
+    let accountSelector: ReturnType<typeof photoSelector> | undefined;
+    let remoteSelector: ReturnType<typeof photoSelector> | undefined;
+    const tokenErrors = new Map<string, string>();
+    const refreshTokenIndicators = () => {
+      tokenErrors.clear();
+      for (const saved of accounts) {
+        const status = this.plugin.tokenStatus(saved.id);
+        const error = tokenExpiredMessage(status);
+        tokenErrors.set(saved.id, error);
+        const consent = status.needsReconnect
+          ? "Authorization required"
+          : status.refreshExpiresAt
+            ? `Consent expires · ${timeRemaining(status.refreshExpiresAt)}`
+            : "Consent expiry not reported";
+        accountSelector?.setDescription(
+          saved.id,
+          `${saved.credentials.accountEmail} · ${consent}`,
+        );
+        accountSelector?.setError(saved.id, error);
+      }
+      if (remoteSelector) {
+        for (const profile of profiles) {
+          const error = tokenErrors.get(profile.accountRef) ?? "";
+          const address = credentials.account(profile.accountRef).accountEmail;
+          remoteSelector.setDescription(
+            profile.id,
+            `${address} · ${profile.folderName}${error ? ` · ${error}` : ""}`,
+          );
+          remoteSelector.setError(profile.id, error);
+        }
+      }
+    };
     if (viewedAccount) {
-      const selector = photoSelector(
+      accountSelector = photoSelector(
         account,
         accounts.map((saved) => ({
           id: saved.id,
@@ -139,22 +171,6 @@ export class RemoteSyncSettings extends PluginSettingTab {
           addLabel: "Add account",
         },
       );
-      const updateAccountRows = () => {
-        for (const saved of accounts) {
-          const status = this.plugin.tokenStatus(saved.id);
-          const consent = status.needsReconnect
-            ? "Authorization required"
-            : status.refreshExpiresAt
-              ? `Consent expires · ${timeRemaining(status.refreshExpiresAt)}`
-              : "Consent expiry not reported";
-          selector.setDescription(
-            saved.id,
-            `${saved.credentials.accountEmail} · ${consent}`,
-          );
-        }
-      };
-      updateAccountRows();
-      countdowns.push(updateAccountRows);
       account.createEl("p", {
         text: "Access tokens renew automatically. This countdown shows the Google consent expiry when provided.",
         cls: "remote-sync-settings-caption",
@@ -244,7 +260,7 @@ export class RemoteSyncSettings extends PluginSettingTab {
       },
     );
     if (profiles.length) {
-      photoSelector(
+      remoteSelector = photoSelector(
         folders,
         profiles.map((profile) => ({
           id: profile.id,
@@ -303,6 +319,10 @@ export class RemoteSyncSettings extends PluginSettingTab {
             ).open(),
         },
       );
+    }
+    if (viewedAccount) {
+      refreshTokenIndicators();
+      countdowns.push(refreshTokenIndicators);
     }
     folders.createEl("p", {
       text: "Each local folder and remote pair has its own sync history. Changes downloaded into a shared folder are visible to other remotes.",

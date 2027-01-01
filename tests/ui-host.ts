@@ -13,6 +13,7 @@ export class UiElement {
   textContent = "";
   attributes: Record<string, string> = {};
   checked = false;
+  indeterminate = false;
   disabled = false;
   hidden = false;
   open = false;
@@ -22,6 +23,7 @@ export class UiElement {
   value = "";
   type = "";
   autocomplete = "";
+  style = { flexGrow: "" };
   listeners: Record<string, (event?: UiEvent) => void> = {};
   constructor(public tag = "div") {}
   empty(): void {
@@ -36,11 +38,17 @@ export class UiElement {
   addClass(...names: string[]): void {
     names.forEach((name) => this.classes.add(name));
   }
+  removeClass(...names: string[]): void {
+    names.forEach((name) => this.classes.delete(name));
+  }
   get ownerDocument(): UiDocument {
     return uiDocument;
   }
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes[name] ?? null;
   }
   appendChild(child: UiElement): UiElement {
     child.remove();
@@ -130,6 +138,7 @@ export class Modal {
 }
 
 class Control {
+  private disabled = false;
   constructor(private element: UiElement) {}
   get buttonEl(): UiElement {
     return this.element;
@@ -145,6 +154,7 @@ class Control {
     return this;
   }
   setDisabled(disabled: boolean): this {
+    this.disabled = disabled;
     this.element.disabled = disabled;
     return this;
   }
@@ -155,7 +165,11 @@ class Control {
     return this;
   }
   onClick(callback: () => void): this {
-    this.element.addEventListener("click", callback);
+    // Obsidian's ButtonComponent stores its own disabled flag and ignores clicks
+    // unless setDisabled() updated it, even if buttonEl.disabled was changed.
+    this.element.addEventListener("click", () => {
+      if (!this.disabled) callback();
+    });
     return this;
   }
   addOption(value: string, label: string): this {

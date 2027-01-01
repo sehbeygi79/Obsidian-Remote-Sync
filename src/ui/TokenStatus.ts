@@ -1,5 +1,28 @@
 import type RemoteSyncPlugin from "../main";
 
+export interface TokenStatusSummary {
+  accessExpiresAt?: number;
+  refreshExpiresAt?: number;
+  needsReconnect: boolean;
+}
+export function tokenExpired(
+  status: TokenStatusSummary,
+  now = Date.now(),
+): boolean {
+  return (
+    status.needsReconnect ||
+    (status.refreshExpiresAt !== undefined && status.refreshExpiresAt <= now)
+  );
+}
+export function tokenExpiredMessage(
+  status: TokenStatusSummary,
+  now = Date.now(),
+): string {
+  if (!tokenExpired(status, now)) return "";
+  return status.needsReconnect
+    ? "Authorization expired · reconnect required"
+    : "Consent expired · reconnect required";
+}
 export function timeRemaining(deadline: number, now = Date.now()): string {
   const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
   if (!seconds) return "Expired";
@@ -31,13 +54,7 @@ export function tokenStatus(
     const status = plugin.tokenStatus(accountRef);
     access.textContent = `Access token · ${status.accessExpiresAt ? timeRemaining(status.accessExpiresAt) : "No cached access token"} · renews automatically when needed`;
     refresh.textContent = `Authorization · ${status.needsReconnect ? "Reconnect required" : status.refreshExpiresAt ? timeRemaining(status.refreshExpiresAt) : "Expiry not supplied by Google"}`;
-    refresh.setAttribute(
-      "data-expired",
-      String(
-        status.needsReconnect ||
-          (!!status.refreshExpiresAt && status.refreshExpiresAt <= Date.now()),
-      ),
-    );
+    refresh.setAttribute("data-expired", String(tokenExpired(status)));
     if (status.refreshExpiresAt)
       refresh.title = `Google-reported refresh-token deadline: ${new Date(status.refreshExpiresAt).toLocaleString()}`;
   };

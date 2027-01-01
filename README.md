@@ -30,7 +30,7 @@ On Android, use the encrypted credential export from a connected desktop install
 
 1. In settings, add or select a local vault folder. Enter `./` to select the whole vault. The default is `materials/`.
 2. Select a remote, then open **Remote Sync: Review Status** from the command palette or the ribbon.
-3. Scan, review the listed differences, and select the actions you want. Conflicts and deletions require an explicit choice.
+3. Scan and expand folders in **Review Status** to inspect their changes. Filter by change type and by **Local** or **Remote**. Choose an action for a compatible folder, group, or individual file, or choose **Skip** to leave it alone. **Apply Suggestions** fills in unambiguous suggestions for files matching the current filters, including collapsed groups. Conflicts, deletions, and other ambiguous changes require an explicit choice.
 4. Apply the selected actions and review the confirmation. Use **History** to inspect results and scan again for remaining changes.
 
 Each local-folder and remote combination has its own sync baseline. Changes in one pairing may appear in another pairing that uses the same local folder. Switching folders or remotes requires a fresh review.

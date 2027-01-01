@@ -8,9 +8,11 @@ export interface PhotoOption {
   description: string;
   account?: Credentials;
   icon?: string;
+  error?: string;
 }
 export interface PhotoSelectorActions {
   heading?: string;
+  hideNativeTooltips?: boolean;
   onAdd?: () => void;
   addLabel?: string;
   onAuthorize?: (id: string) => void;
@@ -32,6 +34,7 @@ export function photoSelector(
 ): {
   setValue: (id: string) => void;
   setDescription: (id: string, description: string) => void;
+  setError: (id: string, error: string) => void;
 } {
   const root = parent.createEl("details", {
     cls: "remote-sync-photo-selector",
@@ -68,15 +71,45 @@ export function photoSelector(
   });
   const buttons: HTMLButtonElement[] = [];
   const descriptions = new Map<string, HTMLElement[]>();
+  const errors = new Map<
+    string,
+    { option: PhotoOption; overlays: HTMLElement[] }
+  >();
+  const applyError = (
+    option: PhotoOption,
+    overlays: HTMLElement[],
+    message: string,
+  ) => {
+    option.error = message;
+    for (const overlay of overlays) {
+      overlay.hidden = !message;
+      overlay.setAttribute("aria-label", message);
+      if (!actions.hideNativeTooltips) overlay.setAttribute("title", message);
+    }
+  };
   const identity = (target: HTMLElement, option: PhotoOption) => {
-    if (option.account) accountAvatar(target, option.account);
+    const visual = target.createDiv({ cls: "remote-sync-selector-visual" });
+    if (option.account) accountAvatar(visual, option.account);
     else {
-      const icon = target.createEl("span", {
+      const icon = visual.createEl("span", {
         cls: "remote-sync-selector-icon",
         attr: { "aria-hidden": "true" },
       });
       setIcon(icon, option.icon ?? "folder");
     }
+    const overlay = visual.createSpan({
+      cls: "remote-sync-token-error-overlay",
+      text: "!",
+      attr: { role: "img" },
+    });
+    overlay.hidden = !option.error;
+    overlay.setAttribute("aria-label", option.error ?? "");
+    if (!actions.hideNativeTooltips)
+      overlay.setAttribute("title", option.error ?? "");
+    const entry = errors.get(option.id) ?? { option, overlays: [] };
+    entry.option = option;
+    entry.overlays.push(overlay);
+    errors.set(option.id, entry);
     const text = target.createDiv({ cls: "remote-sync-selector-text" });
     text.createEl("strong", { text: option.title });
     const description = text.createEl("span", { text: option.description });
@@ -96,7 +129,7 @@ export function photoSelector(
       attr: {
         type: "button",
         "aria-label": title,
-        title,
+        ...(actions.hideNativeTooltips ? {} : { title }),
       },
     });
     setIcon(button, icon);
@@ -122,7 +155,8 @@ export function photoSelector(
         "aria-description",
         `${option.title}. ${option.description}`,
       );
-      trigger.title = `${option.title} · ${option.description}`;
+      if (!actions.hideNativeTooltips)
+        trigger.title = `${option.title} · ${option.description}`;
     }
     buttons.forEach((button, index) =>
       button.setAttribute(
@@ -142,8 +176,14 @@ export function photoSelector(
         "aria-description",
         `${option.title}. ${option.description}`,
       );
-      trigger.title = `${option.title} · ${option.description}`;
+      if (!actions.hideNativeTooltips)
+        trigger.title = `${option.title} · ${option.description}`;
     }
+  };
+  const setError = (id: string, error: string) => {
+    const entry = errors.get(id);
+    if (!entry) return;
+    applyError(entry.option, entry.overlays, error);
   };
   for (const [index, option] of options.entries()) {
     const row = menu.createDiv({ cls: "remote-sync-selector-row" });
@@ -250,5 +290,5 @@ export function photoSelector(
     if (!root.contains(event.relatedTarget as Node | null)) close();
   });
   setValue(value);
-  return { setValue, setDescription };
+  return { setValue, setDescription, setError };
 }

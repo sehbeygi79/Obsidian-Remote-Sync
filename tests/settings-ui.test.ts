@@ -63,7 +63,13 @@ function fixture(connected = true, saved = true) {
     unlock: vi.fn(async () => {
       credentials.unlocked = true;
     }),
-    tokenStatus: vi.fn(() => ({ needsReconnect: false })),
+    tokenStatus: vi.fn(
+      (
+        _ref: string,
+      ): { needsReconnect: boolean; refreshExpiresAt?: number } => ({
+        needsReconnect: false,
+      }),
+    ),
     drive: vi.fn(),
     manager: vi.fn(),
     context: () => "test",
@@ -304,6 +310,121 @@ it("browses another account's tools and token status without switching the activ
   expect(f.plugin.tokenStatus).toHaveBeenLastCalledWith("account-two");
   expect(f.plugin.run).not.toHaveBeenCalled();
   expect(f.credentials.activeRemote!.id).toBe("remote-one");
+});
+
+it("overlays expired-token errors on the account row and every remote row using that account", () => {
+  const f = fixture(),
+    first = {
+      ...f.credentials.credentials,
+      refreshTokenExpiresAt: Date.now() - 60_000,
+    },
+    second = {
+      ...f.credentials.credentials,
+      accountEmail: "second@example.test",
+      refreshTokenExpiresAt: Date.now() + 3_600_000,
+    };
+  Object.defineProperty(f.credentials, "accounts", {
+    get: () => [
+      { id: "account-one", credentials: first },
+      { id: "account-two", credentials: second },
+    ],
+  });
+  f.credentials.remotes = [
+    {
+      id: "remote-one",
+      name: "My remote",
+      accountRef: "account-one",
+      folderId: "folder-one",
+      folderName: "Folder one",
+    },
+    {
+      id: "remote-two",
+      name: "Other remote",
+      accountRef: "account-two",
+      folderId: "folder-two",
+      folderName: "Folder two",
+    },
+    {
+      id: "remote-three",
+      name: "Shared account remote",
+      accountRef: "account-one",
+      folderId: "folder-three",
+      folderName: "Folder three",
+    },
+  ];
+  vi.spyOn(f.credentials, "account").mockImplementation((ref) =>
+    ref === "account-two" ? second : first,
+  );
+  f.plugin.tokenStatus = vi.fn((ref: string) =>
+    ref === "account-one"
+      ? {
+          needsReconnect: false,
+          refreshExpiresAt: Date.now() - 60_000,
+        }
+      : {
+          needsReconnect: false,
+          refreshExpiresAt: Date.now() + 3_600_000,
+        },
+  );
+  f.tab.display();
+  const selectors = f.root.all((el) =>
+    el.classes.has("remote-sync-photo-selector"),
+  );
+  const visibleOverlays = (selector: UiElement) =>
+    selector.all(
+      (el) => el.classes.has("remote-sync-token-error-overlay") && !el.hidden,
+    );
+  expect(selectors).toHaveLength(3);
+  expect(visibleOverlays(selectors[0]!)).toHaveLength(2);
+  expect(visibleOverlays(selectors[2]!)).toHaveLength(3);
+  expect(
+    text(
+      selectors[2]!.all(
+        (el) => el.attributes["data-value"] === "remote-two",
+      )[0]!,
+    ),
+  ).not.toContain("expired");
+  expect(
+    text(
+      selectors[2]!.all(
+        (el) => el.attributes["data-value"] === "remote-three",
+      )[0]!,
+    ),
+  ).toContain("Consent expired");
+  expect(visibleOverlays(selectors[0]!)[0]!.attributes["aria-label"]).toContain(
+    "expired",
+  );
+});
+
+it("overlays authorization errors after reconnect is required and clears them when valid", () => {
+  const f = fixture();
+  f.plugin.tokenStatus = vi.fn(() => ({
+    needsReconnect: true,
+    refreshExpiresAt: undefined,
+  }));
+  f.tab.display();
+  const selectors = f.root.all((el) =>
+    el.classes.has("remote-sync-photo-selector"),
+  );
+  const visibleOverlays = (selector: UiElement) =>
+    selector.all(
+      (el) => el.classes.has("remote-sync-token-error-overlay") && !el.hidden,
+    );
+  expect(visibleOverlays(selectors[0]!)).toHaveLength(2);
+  expect(visibleOverlays(selectors[2]!)).toHaveLength(2);
+  expect(visibleOverlays(selectors[0]!)[0]!.attributes["aria-label"]).toContain(
+    "reconnect required",
+  );
+  f.plugin.tokenStatus = vi.fn(() => ({
+    needsReconnect: false,
+    refreshExpiresAt: undefined,
+  }));
+  f.tab.display();
+  const refreshed = f.root.all((el) =>
+    el.classes.has("remote-sync-photo-selector"),
+  );
+  expect(visibleOverlays(refreshed[0]!)).toHaveLength(0);
+  expect(visibleOverlays(refreshed[2]!)).toHaveLength(0);
 });
 
 it("saves the simultaneous transfer limit on this device without scanning or refreshing credentials", async () => {

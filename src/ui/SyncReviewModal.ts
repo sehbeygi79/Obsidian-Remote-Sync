@@ -1,7 +1,7 @@
 import { App, Modal, Setting, setIcon } from "obsidian";
+import type { ButtonComponent } from "obsidian";
 import type RemoteSyncPlugin from "../main";
-import type { Action, Category, Review, TransferProgress } from "../sync/types";
-import { equal } from "../sync/ReconciliationEngine";
+import type { Change, Review, TransferProgress } from "../sync/types";
 import { massDeletion } from "../sync/SyncExecutor";
 import { confirm, form } from "./Dialogs";
 import { FolderBrowser } from "./FolderBrowser";
@@ -12,26 +12,25 @@ import { photoSelector } from "./PhotoSelector";
 import { pageHeader } from "./PageHeader";
 import { renderOperationSummary } from "./OperationSummary";
 import { syncCommits } from "./HistoryGroups";
-const LABELS: Partial<Record<Action, string>> = {
-  upload: "Upload to Drive",
-  download: "Download to device",
-  "use-local": "Use Local — overwrite remote",
-  "use-remote": "Use Remote — overwrite local",
-  "trash-local": "Trash Local",
-  "trash-remote": "Trash Remote",
-  "local-path": "Apply Local Path to Remote",
-  "remote-path": "Apply Remote Path to Local",
-  accept: "Confirm as in sync",
-};
-const CATEGORIES: Record<Category, string> = {
-  addition: "Added",
-  modification: "Modified",
-  deletion: "Deleted",
-  rename: "Moved / renamed",
-  conflict: "Conflicts",
-  equal: "In sync",
-  blocked: "Blocked",
-};
+import { tokenExpiredMessage } from "./TokenStatus";
+import {
+  REVIEW_CHANGE_TYPES,
+  ReviewTree,
+  type TreeExpansion,
+} from "./ReviewTree";
+import {
+  ACTION_LABELS,
+  ALL_DIFFERENCES,
+  ReviewTreeModel,
+  type Decision,
+  type ReviewFilter,
+  type ReviewScope,
+} from "./ReviewTreeModel";
+const FILTERS = {
+  all: ["All differences", "list-filter"],
+  ...REVIEW_CHANGE_TYPES,
+  equal: ["In sync", "check"],
+} as const satisfies Record<ReviewFilter, readonly [string, string]>;
 interface BatchProgress {
   total: number;
   completed: number;
@@ -48,7 +47,7 @@ function metadata(parent: HTMLElement, label: string, value: string): void {
   row.createEl("span", { text: label, cls: "remote-sync-meta-label" });
   row.createEl("span", { text: value, cls: "remote-sync-meta-value" });
 }
-function actionWarning(action: Action): string {
+function actionWarning(action: Decision): string {
   if (action === "use-local") return "Replaces the remote file’s contents.";
   if (action === "use-remote") return "Replaces the local file’s contents.";
   if (action === "trash-local") return "Moves the local file to trash.";
@@ -56,15 +55,14 @@ function actionWarning(action: Action): string {
   return "";
 }
 export class SyncReviewModal extends Modal {
-  // Modal.open() owns `selection` for restoring editor focus.
-  private selectedActions = new Map<string, Action>();
-  private choices = new Map<string, Action>();
-  private filter: Category | "all" = "all";
-  private settingsOpen = false;
+  private decisions?: ReviewTreeModel;
+  private filterScope: ReviewScope = ALL_DIFFERENCES;
+  private settingsOpen = true;
   private applying = false;
-  private consumed = new Set<string>();
-  private expandedFiles = new Set<string>();
-  private expandedGroups = new Set<string>();
+  private expansion: Record<"all" | "conflict", TreeExpansion> = {
+    all: { overrides: new Map(), collapsed: false },
+    conflict: { overrides: new Map(), collapsed: false },
+  };
   private batchProgress: BatchProgress | null = null;
   private progressStatusEl?: HTMLElement;
   private progressFileEl?: HTMLElement;
@@ -75,6 +73,9 @@ export class SyncReviewModal extends Modal {
   private scanStatusEl?: HTMLElement;
   private fileTransfers: TransferProgress[] = [];
   private fileTransferEl?: HTMLElement;
+  private suggestionsEl?: HTMLInputElement;
+  private pendingEl?: HTMLElement;
+  private applyButton?: ButtonComponent;
   constructor(
     app: App,
     private plugin: RemoteSyncPlugin,
@@ -97,6 +98,9 @@ export class SyncReviewModal extends Modal {
     const fileScrollTop =
       el.querySelector<HTMLElement>(".remote-sync-files")?.scrollTop ?? 0;
     el.empty();
+    this.suggestionsEl = undefined;
+    this.pendingEl = undefined;
+    this.applyButton = undefined;
     const topbar = el.createDiv({ cls: "remote-sync-review-topbar" });
     const menu = topbar.createEl("button", {
       cls: "remote-sync-review-menu",
@@ -108,12 +112,12 @@ export class SyncReviewModal extends Modal {
       },
     });
     setIcon(menu, "menu");
-    menu.addEventListener("click", () => {
-      this.settingsOpen = !this.settingsOpen;
-      this.render();
-    });
     const header = pageHeader(topbar, "Review Status");
     header.addClass("remote-sync-review-header");
+    header.createSpan({
+      cls: "remote-sync-tree-direction",
+      text: "Local ↔ Remote",
+    });
     const layout = el.createDiv({ cls: "remote-sync-review-layout" });
     const overview = layout.createDiv({
       cls: "remote-sync-review-overview",
@@ -123,6 +127,11 @@ export class SyncReviewModal extends Modal {
       },
     });
     overview.hidden = !this.settingsOpen;
+    menu.addEventListener("click", () => {
+      this.settingsOpen = !this.settingsOpen;
+      overview.hidden = !this.settingsOpen;
+      menu.setAttribute("aria-expanded", String(this.settingsOpen));
+    });
     const main = layout.createDiv({ cls: "remote-sync-review-main" });
     const review = this.review;
     const unlocked = this.plugin.credentials.unlocked;
@@ -138,13 +147,14 @@ export class SyncReviewModal extends Modal {
         review.selectionVersion === this.plugin.selectionVersion) &&
       (!review.profileId ||
         review.profileId === this.plugin.credentials.activeRemote?.id);
-    const changes = ready ? review!.changes : [];
-    const last = Math.max(
-      0,
-      ...Object.values(this.plugin.state.state.baselines[context] ?? {}).map(
-        (b) => b.syncedAt,
-      ),
-    );
+    const decisions = ready
+      ? (this.decisions ??= new ReviewTreeModel(review.changes))
+      : undefined;
+    let last = 0;
+    for (const baseline of Object.values(
+      this.plugin.state.state.baselines[context] ?? {},
+    ))
+      last = Math.max(last, baseline.syncedAt);
     const topActions = topbar.createDiv({
       cls: "remote-sync-review-top-actions",
     });
@@ -175,6 +185,7 @@ export class SyncReviewModal extends Modal {
       this.applying || this.scanning,
       {
         heading: "Local Folder",
+        hideNativeTooltips: true,
         addLabel: "Add local",
         onAdd: () =>
           this.plugin.run(async () => {
@@ -216,16 +227,28 @@ export class SyncReviewModal extends Modal {
     );
     const remoteField = locations.createDiv({ cls: "remote-sync-scope-field" });
     const profiles = unlocked ? (this.plugin.credentials.remotes ?? []) : [];
+    const accountTokenError = (accountRef: string): string => {
+      try {
+        const status = this.plugin.tokenStatus?.(accountRef);
+        return status ? tokenExpiredMessage(status) : "";
+      } catch {
+        return "";
+      }
+    };
     if (profiles.length) {
       photoSelector(
         remoteField,
-        profiles.map((remote) => ({
-          id: remote.id,
-          title: remote.name,
-          description: this.plugin.credentials.account(remote.accountRef)
-            .accountEmail,
-          account: this.plugin.credentials.account(remote.accountRef),
-        })),
+        profiles.map((remote) => {
+          const account = this.plugin.credentials.account(remote.accountRef);
+          const error = accountTokenError(remote.accountRef);
+          return {
+            id: remote.id,
+            title: remote.name,
+            description: `${account.accountEmail}${error ? ` · ${error}` : ""}`,
+            account,
+            error,
+          };
+        }),
         this.plugin.credentials.activeRemote?.id ?? "",
         "Remote profile",
         (id) => {
@@ -249,6 +272,7 @@ export class SyncReviewModal extends Modal {
         this.applying || this.scanning,
         {
           heading: "Remote Folder",
+          hideNativeTooltips: true,
           addLabel: "Add remote",
           onAdd: () =>
             new FolderBrowser(
@@ -294,6 +318,7 @@ export class SyncReviewModal extends Modal {
         this.applying || this.scanning,
         {
           heading: "Remote Folder",
+          hideNativeTooltips: true,
           addLabel: "Add remote",
           onAdd: () =>
             new FolderBrowser(
@@ -313,83 +338,79 @@ export class SyncReviewModal extends Modal {
         },
       );
     }
-    const counts = new Map<Category, number>();
-    for (const c of changes)
-      counts.set(c.category, (counts.get(c.category) ?? 0) + 1);
     const filterSection = overview.createEl("section", {
       cls: "remote-sync-filter-section",
       attr: { "aria-label": "Filter" },
     });
-    photoSelector(
+    filterSection.createEl("h3", {
+      text: "Filter",
+      cls: "remote-sync-selector-heading",
+    });
+    let tree: ReviewTree | undefined;
+    const showPreview = () => {
+      tree?.show(this.filterScope);
+      decisions?.setSuggestionScope(this.filterScope);
+      this.updateSuggestionControl(decisions);
+    };
+    const setFilter = (filter: ReviewFilter) => {
+      if (this.filterScope.filter === filter) return;
+      this.filterScope = { ...this.filterScope, filter };
+      categorySelector.setValue(filter);
+      showPreview();
+    };
+    const categorySelector = photoSelector(
       filterSection,
-      (
-        [
-          "all",
-          "addition",
-          "modification",
-          "deletion",
-          "rename",
-          "conflict",
-          "equal",
-          "blocked",
-        ] as const
-      ).map((category) => ({
-        id: category,
-        title: category === "all" ? "All differences" : CATEGORIES[category],
+      Object.entries(FILTERS).map(([id, [title, icon]]) => ({
+        id,
+        title,
         description: "",
-        icon: "list-filter",
+        icon,
       })),
-      this.filter,
+      this.filterScope.filter,
       "Filter file status",
-      (value) => {
-        this.filter = value as Category | "all";
-        this.render();
-      },
+      (value) => setFilter(value as ReviewFilter),
       this.applying || !ready,
-      { heading: "Filter" },
+      { hideNativeTooltips: true },
     );
-    const visible = changes.filter((c) =>
-      this.filter === "all"
-        ? c.classification !== "Synchronized"
-        : this.filter === "conflict"
-          ? c.category === "conflict" ||
-            (c.category === "rename" &&
-              (c.classification === "Conflicting paths" ||
-                !equal(c.local, c.remote)))
-          : c.category === this.filter,
-    );
-    const eligible = visible.filter(
-      (c) => c.category !== "blocked" && !this.consumed.has(c.key),
-    );
-    const allSelected =
-      eligible.length > 0 &&
-      eligible.every((c) => this.selectedActions.has(c.key));
-    const selectAll = topActions.createEl("button", {
-      cls: "remote-sync-group-selection-toggle remote-sync-select-all-toggle",
+    const sideFilters = filterSection.createDiv({
+      cls: "remote-sync-filter-sides",
+      attr: { role: "group", "aria-label": "Change side" },
+    });
+    for (const [side, text] of [
+      ["local", "Local"],
+      ["remote", "Remote"],
+    ] as const) {
+      const label = sideFilters.createEl("label");
+      const input = label.createEl("input", {
+        type: "checkbox",
+        attr: { "aria-label": text },
+      });
+      label.createSpan({ text });
+      input.checked = this.filterScope[side];
+      input.disabled = this.applying || !ready;
+      input.addEventListener("change", () => {
+        if (input.disabled) return;
+        this.filterScope = { ...this.filterScope, [side]: input.checked };
+        showPreview();
+      });
+    }
+    const suggestions = topActions.createEl("label", {
+      cls: "remote-sync-tree-suggestions",
       attr: {
-        type: "button",
-        "aria-label": allSelected ? "Deselect All" : "Select All",
-        "aria-pressed": String(allSelected),
-        "aria-disabled": String(this.applying || !ready || !eligible.length),
+        title:
+          "Apply suggestions to files matching the current filters, including collapsed groups.",
       },
     });
-    setIcon(selectAll, allSelected ? "square-check" : "square");
-    selectAll.createSpan({
-      text: allSelected ? "Deselect All" : "Select All",
-      cls: "remote-sync-group-selection-label",
+    const suggestionsInput = suggestions.createEl("input", {
+      type: "checkbox",
+      attr: { "aria-label": "Apply Suggestions" },
     });
-    selectAll.addEventListener("click", () => {
-      if (this.applying || !ready || !eligible.length) return;
-      this.batchProgress = null;
-      for (const c of eligible) {
-        if (allSelected) this.selectedActions.delete(c.key);
-        else
-          this.selectedActions.set(
-            c.key,
-            this.choices.get(c.key) ?? c.suggested,
-          );
-      }
-      this.render();
+    suggestions.createSpan({ text: "Apply Suggestions" });
+    this.suggestionsEl = suggestionsInput;
+    suggestionsInput.addEventListener("change", () => {
+      if (!decisions || this.applying || suggestionsInput.disabled) return;
+      tree?.update(decisions.applySuggestions(suggestionsInput.checked));
+      this.updateDecisions(decisions);
     });
     const scanControls = new Setting(
       topActions.createDiv({ cls: "remote-sync-top-scan" }),
@@ -427,19 +448,14 @@ export class SyncReviewModal extends Modal {
         "history",
       );
     });
-    const badges = main.createDiv({ cls: "remote-sync-counts" });
-    for (const [category, count] of counts)
-      badges.createEl("span", {
-        text: `${count} ${CATEGORIES[category]}`,
-        cls: `remote-sync-badge remote-sync-tone-${category}`,
-      });
-    if (!ready)
-      badges.createEl("span", {
-        text: this.scanError ? "Status unavailable" : "Checking status…",
-        cls: "remote-sync-status-pending",
-      });
     const warnings = main.createDiv({ cls: "remote-sync-warnings" });
     if (ready) {
+      const blocked = decisions?.changeCounts.blocked ?? 0;
+      if (blocked)
+        warnings.createEl("p", {
+          text: `${blocked} blocked ${blocked === 1 ? "entry cannot" : "entries cannot"} be synchronized. See All differences for details.`,
+          cls: "remote-sync-warning",
+        });
       for (const warning of [
         ...review!.local.warnings,
         ...review!.remote.warnings,
@@ -467,6 +483,7 @@ export class SyncReviewModal extends Modal {
           cls: "remote-sync-warning",
         });
     }
+    const treeHeader = main.createDiv({ cls: "remote-sync-tree-header" });
     const files = main.createDiv({ cls: "remote-sync-files" });
     files.setAttribute(
       "aria-busy",
@@ -477,330 +494,20 @@ export class SyncReviewModal extends Modal {
         files,
         !!review && !this.scanning && !this.scanError,
       );
-    else if (!visible.length) {
-      const synchronized =
-        this.filter === "all" &&
-        changes.every((c) => c.classification === "Synchronized");
-      const empty = files.createDiv({ cls: "remote-sync-empty" });
-      empty.createEl("strong", {
-        text: synchronized
-          ? "Everything is up to date"
-          : "No files match this filter",
+    if (decisions) {
+      tree = new ReviewTree(treeHeader, files, decisions, {
+        applying: this.applying,
+        sharedFolders: review!.remote.folderShared,
+        expansion: this.expansion,
+        setFilter,
+        change: () => this.updateDecisions(decisions),
+        fileDetails: (parent, change, suggestion, reviewed) =>
+          this.renderFileDetails(parent, change, context, suggestion, reviewed),
       });
-      empty.createEl("p", {
-        text: synchronized
-          ? "Your files match. Choose “In sync” above to inspect them."
-          : "Choose another filter to see other changes.",
-      });
-    }
-    const groups = new Map<string, typeof visible>();
-    for (const change of visible) {
-      const folder = change.path.includes("/")
-        ? change.path.slice(0, change.path.lastIndexOf("/"))
-        : "";
-      const key = JSON.stringify([
-        folder,
-        change.classification,
-        change.actions,
-      ]);
-      const members = groups.get(key) ?? [];
-      members.push(change);
-      groups.set(key, members);
-    }
-    for (const [key, members] of groups) {
-      const folder = members[0]!.path.includes("/")
-        ? members[0]!.path.slice(0, members[0]!.path.lastIndexOf("/"))
-        : "";
-      const eligible = members.filter(
-        (c) => c.category !== "blocked" && !this.consumed.has(c.key),
-      );
-      const commonActions = members[0]!.actions.filter(
-        (action) =>
-          action !== "skip" && members.every((c) => c.actions.includes(action)),
-      );
-      const sharedDefault = members.every(
-        (c) => c.suggested === members[0]!.suggested,
-      )
-        ? members[0]!.suggested
-        : commonActions[0]!;
-      for (const c of eligible)
-        if (!this.choices.has(c.key)) this.choices.set(c.key, sharedDefault);
-      const category = members[0]!.category;
-      const sharedFolder =
-        !!folder && this.review?.remote.folderShared?.[folder];
-      const selectedCount = members.filter((c) =>
-        this.selectedActions.has(c.key),
-      ).length;
-      const group = files.createDiv({
-        cls: `remote-sync-group remote-sync-tone-${category}${sharedFolder ? " remote-sync-group-shared" : ""}${selectedCount ? " remote-sync-group-has-selection" : ""}`,
-      });
-      const disclosure = group.createEl("details", {
-        cls: "remote-sync-group-disclosure",
-      });
-      disclosure.open = this.expandedGroups.has(key);
-      disclosure.addEventListener("toggle", () => {
-        if (disclosure.open) this.expandedGroups.add(key);
-        else this.expandedGroups.delete(key);
-      });
-      const summary = disclosure.createEl("summary", {
-        cls: "remote-sync-group-heading",
-      });
-      const allSelected =
-        eligible.length > 0 &&
-        eligible.every((c) => this.selectedActions.has(c.key));
-      const leading = summary.createDiv({ cls: "remote-sync-group-leading" });
-      setIcon(
-        leading.createEl("span", {
-          cls: "remote-sync-group-folder-icon",
-          attr: { "aria-hidden": "true" },
-        }),
-        "folder",
-      );
-      if (sharedFolder)
-        setIcon(
-          leading.createEl("span", {
-            cls: "remote-sync-group-shared-icon",
-            attr: { "aria-label": "Shared folder" },
-          }),
-          "users",
-        );
-      summary.createEl("strong", {
-        text: folder ? `/${folder}/` : "/",
-        cls: "remote-sync-group-path",
-      });
-      summary.createEl("span", {
-        text: `${members.length} ${members.length === 1 ? "file" : "files"}`,
-        cls: "remote-sync-badge remote-sync-tone-neutral remote-sync-group-count",
-      });
-      summary.createEl("span", {
-        text: members[0]!.classification,
-        cls: `remote-sync-badge remote-sync-tone-${category}`,
-      });
-      if (selectedCount)
-        summary.createEl("span", {
-          text: `${selectedCount} selected`,
-          cls: "remote-sync-badge remote-sync-group-selected-count",
-        });
-      const selectionToggle = leading.createEl("button", {
-        cls: "remote-sync-group-selection-toggle",
-        attr: {
-          type: "button",
-          "aria-label": allSelected ? "Deselect group" : "Select group",
-          "aria-pressed": String(allSelected),
-          "aria-disabled": String(this.applying || !eligible.length),
-        },
-      });
-      setIcon(selectionToggle, allSelected ? "square-check" : "square");
-      selectionToggle.createSpan({
-        text: allSelected ? "Deselect group" : "Select group",
-        cls: "remote-sync-group-selection-label",
-      });
-      selectionToggle.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (this.applying || !eligible.length) return;
-        this.batchProgress = null;
-        if (allSelected) {
-          for (const c of eligible) this.selectedActions.delete(c.key);
-        } else {
-          for (const c of eligible)
-            this.selectedActions.set(
-              c.key,
-              this.choices.get(c.key) ?? sharedDefault,
-            );
-        }
-        this.render();
-      });
-      const controls = new Setting(
-        group.createDiv({ cls: "remote-sync-group-controls" }),
-      );
-      controls.addDropdown((dropdown) => {
-        dropdown.selectEl.setAttribute(
-          "aria-label",
-          `Action for ${folder || "Root"} ${members[0]!.classification}`,
-        );
-        const choices = new Set(
-          eligible.map((c) => this.choices.get(c.key) ?? sharedDefault),
-        );
-        if (choices.size > 1) dropdown.addOption("mixed", "Mixed actions");
-        for (const action of commonActions)
-          dropdown.addOption(action, LABELS[action] ?? action);
-        dropdown
-          .setValue(
-            choices.size > 1 ? "mixed" : ([...choices][0] ?? sharedDefault),
-          )
-          .setDisabled(this.applying || !eligible.length)
-          .onChange((value) => {
-            if (value === "mixed") return;
-            for (const c of eligible) {
-              this.choices.set(c.key, value as Action);
-              if (this.selectedActions.has(c.key))
-                this.selectedActions.set(c.key, value as Action);
-            }
-            this.render();
-          });
-      });
-      const groupFiles = disclosure.createDiv({
-        cls: "remote-sync-group-files",
-      });
-      for (const c of members) {
-        const card = groupFiles.createDiv({ cls: "remote-sync-file" });
-        card.setAttribute("data-category", c.category);
-        const heading = card.createDiv({ cls: "remote-sync-file-heading" });
-        const selection = heading.createDiv({
-          cls: "remote-sync-file-selection",
-        });
-        const checkbox = selection.createEl("input", {
-          type: "checkbox",
-          cls: "remote-sync-file-checkbox",
-          attr: { "aria-label": `Select ${c.path}` },
-        });
-        const info = heading.createDiv({ cls: "remote-sync-file-info" });
-        const name = info.createDiv({ cls: "remote-sync-file-name" });
-        name.createEl("strong", { text: c.path.split("/").pop() ?? c.path });
-        name.createEl("span", {
-          text: c.classification,
-          cls: `remote-sync-badge remote-sync-tone-${c.category}`,
-        });
-        if (c.remote?.shared) {
-          card.addClass("remote-sync-file-shared");
-          setIcon(
-            selection.createSpan({ cls: "remote-sync-shared-icon" }),
-            "users",
-          );
-          const permission = c.remote.permissions;
-          name.createEl("span", {
-            text: permission?.edit
-              ? "Editable"
-              : permission?.download
-                ? "Read only"
-                : "Download restricted",
-            cls: "remote-sync-badge remote-sync-tone-neutral",
-          });
-        }
-        const folder = c.path.includes("/")
-          ? c.path.slice(0, c.path.lastIndexOf("/"))
-          : "";
-        if (c.localPath !== c.remotePath)
-          info.createEl("div", {
-            text: `Local: ${c.localPath} · Remote: ${c.remotePath}`,
-            cls: "remote-sync-file-path",
-          });
-        else if (folder)
-          info.createEl("div", { text: folder, cls: "remote-sync-file-path" });
-        const setting = new Setting(
-          heading.createDiv({ cls: "remote-sync-file-actions" }),
-        );
-        checkbox.checked = this.selectedActions.has(c.key);
-        checkbox.disabled =
-          this.applying || c.category === "blocked" || this.consumed.has(c.key);
-        checkbox.addEventListener("change", () => {
-          this.batchProgress = null;
-          if (checkbox.checked)
-            this.selectedActions.set(
-              c.key,
-              this.choices.get(c.key) ?? c.suggested,
-            );
-          else this.selectedActions.delete(c.key);
-          this.render();
-        });
-        const risk = card.createEl("p", { cls: "remote-sync-file-risk" });
-        risk.textContent = actionWarning(
-          this.choices.get(c.key) ?? c.suggested,
-        );
-        risk.hidden = !risk.textContent;
-        setting.addDropdown((d) => {
-          for (const action of c.actions)
-            if (action !== "skip")
-              d.addOption(action, LABELS[action] ?? action);
-          d.setValue(this.choices.get(c.key) ?? c.suggested)
-            .setDisabled(this.applying || this.consumed.has(c.key))
-            .onChange((v) => {
-              this.choices.set(c.key, v as Action);
-              if (this.selectedActions.has(c.key))
-                this.selectedActions.set(c.key, v as Action);
-              risk.textContent = actionWarning(v as Action);
-              risk.hidden = !risk.textContent;
-              this.render();
-            });
-        });
-        const details = card.createEl("details", {
-          cls: "remote-sync-file-details",
-        });
-        details.open = this.expandedFiles.has(c.key);
-        details.addEventListener("toggle", () => {
-          if (details.open) this.expandedFiles.add(c.key);
-          else this.expandedFiles.delete(c.key);
-        });
-        details.createEl("summary", { text: "Why is this file listed?" });
-        details.createEl("p", {
-          text: c.explanation,
-        });
-        const detailMetadata = details.createDiv({
-          cls: "remote-sync-detail-metadata",
-        });
-        metadata(
-          detailMetadata,
-          "Suggested action",
-          LABELS[c.suggested] ?? c.suggested,
-        );
-        metadata(
-          detailMetadata,
-          "Local",
-          `${size(c.local?.size)} · ${stamp(c.local?.modifiedAt)}`,
-        );
-        metadata(
-          detailMetadata,
-          "Remote",
-          `${size(c.remote?.size)} · ${stamp(c.remote?.modifiedAt)}`,
-        );
-        metadata(
-          detailMetadata,
-          "Last synchronized",
-          stamp(c.baseline?.syncedAt),
-        );
-        const observed = this.plugin.state.state.seen[context]?.[c.key];
-        metadata(
-          detailMetadata,
-          "First observed",
-          stamp(observed?.firstSeenAt),
-        );
-        metadata(detailMetadata, "Last observed", stamp(observed?.lastSeenAt));
-        const technical = details.createEl("details", {
-          cls: "remote-sync-technical",
-        });
-        technical.createEl("summary", { text: "Hashes and technical details" });
-        technical.createEl("p", {
-          text: "Timestamps are hints. Content hashes and confirmed state determine the classification.",
-        });
-        technical.createEl("pre", {
-          text: JSON.stringify(
-            { baseline: c.baseline, local: c.local, remote: c.remote },
-            null,
-            2,
-          ),
-        });
-        new Setting(details).addButton((b) =>
-          b
-            .setButtonText("Per-file history")
-            .onClick(() =>
-              new HistoryModal(
-                this.app,
-                this.plugin.state,
-                c.path,
-                context,
-              ).open(),
-            ),
-        );
-        if (this.consumed.has(c.key))
-          card.createEl("p", {
-            text: "Reviewed. Scan again to review this path.",
-          });
-      }
+      showPreview();
     }
     const footer = main.createDiv({ cls: "remote-sync-review-footer" });
     this.progressStatusEl = footer.createEl("p", {
-      text: `Selected operations: ${this.selectedActions.size}`,
       cls: "remote-sync-progress-status",
       attr: { role: "status", "aria-live": "polite" },
     });
@@ -814,7 +521,7 @@ export class SyncReviewModal extends Modal {
     this.fileTransferEl = footer.createDiv({
       cls: "remote-sync-file-transfer",
     });
-    this.updateProgress();
+    this.pendingEl = footer.createDiv({ cls: "remote-sync-tree-pending" });
     this.updateFileTransfer();
     new Setting(footer)
       .addButton((b) =>
@@ -825,18 +532,17 @@ export class SyncReviewModal extends Modal {
             else this.close();
           }),
       )
-      .addButton((b) =>
-        b
-          .setButtonText("Apply Selected")
+      .addButton((b) => {
+        this.applyButton = b;
+        b.setButtonText("Apply Selected")
           .setCta()
-          .setDisabled(this.applying || !ready || !this.selectedActions.size)
           .onClick(() => {
             this.plugin.run(async () => {
-              if (this.applying) return;
+              if (this.applying || !decisions?.ready || this.closed) return;
               this.applying = true;
               this.batchProgress = null;
-              this.render();
               try {
+                this.render();
                 if (
                   !review ||
                   !ready ||
@@ -851,12 +557,8 @@ export class SyncReviewModal extends Modal {
                   throw new Error(
                     "Credentials locked or configuration changed. Scan before applying.",
                   );
-                const selected = review.changes
-                  .filter((c) => this.selectedActions.has(c.key))
-                  .map((change) => ({
-                    change,
-                    action: this.selectedActions.get(change.key)!,
-                  }));
+                const executor = this.plugin.executor;
+                const selected = decisions.plan();
                 const destructive = selected.filter(
                   (s) =>
                     s.action.startsWith("trash") || s.action.startsWith("use-"),
@@ -871,6 +573,10 @@ export class SyncReviewModal extends Modal {
                         cls: "remote-sync-summary-intro",
                       });
                       renderOperationSummary(container, selected);
+                      if (decisions.unresolved)
+                        container.createEl("p", {
+                          text: `${this.conflictsPending(decisions.unresolved)} and will be left unchanged.`,
+                        });
                     },
                     destructive > 0,
                   ))
@@ -891,6 +597,7 @@ export class SyncReviewModal extends Modal {
                   ))
                 )
                   return;
+                if (this.closed) return;
                 this.batchProgress = {
                   total: selected.length,
                   completed: 0,
@@ -903,7 +610,7 @@ export class SyncReviewModal extends Modal {
                   phase: "running",
                 };
                 this.updateProgress();
-                const result = await this.plugin.executor!.apply(
+                const result = await executor.apply(
                   review,
                   selected,
                   true,
@@ -924,14 +631,11 @@ export class SyncReviewModal extends Modal {
                     this.updateFileTransfer();
                   },
                 );
-                for (const op of result)
-                  if (op.status !== "Cancelled") {
-                    const c = selected.find((s) => s.change.path === op.path);
-                    if (c) {
-                      this.consumed.add(c.change.key);
-                      this.selectedActions.delete(c.change.key);
-                    }
-                  }
+                for (const [index, op] of result.entries()) {
+                  const entry = selected[index];
+                  if (entry && op.status !== "Cancelled")
+                    decisions.markReviewed(entry.change.key);
+                }
                 const progress = this.batchProgress;
                 progress.completed = result.filter(
                   (o) => o.status !== "Cancelled",
@@ -969,18 +673,132 @@ export class SyncReviewModal extends Modal {
                 if (!this.closed) this.render();
               }
             });
+          });
+        setIcon(
+          b.buttonEl.createSpan({
+            cls: "remote-sync-tree-icon",
+            attr: { "aria-hidden": "true" },
           }),
-      );
-    // Restore only after the rows and footer have their final layout. Rebuilding
-    // the list after a selection otherwise resets its independent scroll area.
+          "arrow-right",
+        );
+      });
+    this.updateDecisionControls(decisions);
+    this.updateProgress();
     files.scrollTop = fileScrollTop;
+  }
+  private conflictsPending(count: number): string {
+    return `${count} ${count === 1 ? "conflict needs" : "conflicts need"} a decision`;
+  }
+  private updateSuggestionControl(decisions?: ReviewTreeModel): void {
+    if (!this.suggestionsEl) return;
+    const count = decisions?.suggestionCount ?? 0;
+    const selected = decisions?.suggestionsSelected ?? 0;
+    this.suggestionsEl.checked =
+      count > 0 && (!!decisions?.suggestionsEnabled || selected === count);
+    this.suggestionsEl.indeterminate =
+      selected < count && (selected > 0 || this.suggestionsEl.checked);
+    this.suggestionsEl.disabled = this.applying || !count;
+  }
+  private updateDecisionControls(decisions?: ReviewTreeModel): void {
+    this.updateSuggestionControl(decisions);
+    if (this.progressStatusEl)
+      this.progressStatusEl.textContent = `Selected operations: ${decisions?.ready ?? 0}`;
+    if (this.pendingEl) {
+      const count = decisions?.unresolved ?? 0;
+      this.pendingEl.hidden = !count;
+      this.pendingEl.textContent = count ? this.conflictsPending(count) : "";
+    }
+    this.applyButton?.setDisabled(this.applying || !decisions?.ready);
+  }
+  private updateDecisions(decisions: ReviewTreeModel): void {
+    this.batchProgress = null;
+    this.updateDecisionControls(decisions);
+    this.updateProgress();
+  }
+  private renderFileDetails(
+    details: HTMLElement,
+    change: Change,
+    context: string,
+    suggestion: Decision,
+    reviewed: boolean,
+  ): (decision: Decision) => void {
+    if (change.localPath !== change.remotePath)
+      details.createEl("p", {
+        text: `Local: ${change.localPath} · Remote: ${change.remotePath}`,
+      });
+    details.createEl("p", { text: change.explanation });
+    const risk = details.createEl("p", { cls: "remote-sync-file-risk" });
+    const detailMetadata = details.createDiv({
+      cls: "remote-sync-detail-metadata",
+    });
+    if (suggestion)
+      metadata(detailMetadata, "Suggested action", ACTION_LABELS[suggestion]);
+    metadata(
+      detailMetadata,
+      "Local",
+      `${size(change.local?.size)} · ${stamp(change.local?.modifiedAt)}`,
+    );
+    metadata(
+      detailMetadata,
+      "Remote",
+      `${size(change.remote?.size)} · ${stamp(change.remote?.modifiedAt)}`,
+    );
+    metadata(
+      detailMetadata,
+      "Last synchronized",
+      stamp(change.baseline?.syncedAt),
+    );
+    const observed = this.plugin.state.state.seen[context]?.[change.key];
+    metadata(detailMetadata, "First observed", stamp(observed?.firstSeenAt));
+    metadata(detailMetadata, "Last observed", stamp(observed?.lastSeenAt));
+    const technical = details.createEl("details", {
+      cls: "remote-sync-technical",
+    });
+    technical.createEl("summary", { text: "Hashes and technical details" });
+    technical.createEl("p", {
+      text: "Timestamps are hints. Content hashes and confirmed state determine the classification.",
+    });
+    technical.addEventListener("toggle", () => {
+      if (!technical.open || technical.querySelector("pre")) return;
+      technical.createEl("pre", {
+        text: JSON.stringify(
+          {
+            baseline: change.baseline,
+            local: change.local,
+            remote: change.remote,
+          },
+          null,
+          2,
+        ),
+      });
+    });
+    new Setting(details).addButton((b) =>
+      b
+        .setButtonText("Per-file history")
+        .onClick(() =>
+          new HistoryModal(
+            this.app,
+            this.plugin.state,
+            change.path,
+            context,
+          ).open(),
+        ),
+    );
+    if (reviewed)
+      details.createEl("p", {
+        text: "Reviewed. Scan again to review this path.",
+      });
+    return (decision) => {
+      risk.textContent = actionWarning(decision);
+      risk.hidden = !risk.textContent;
+    };
   }
   /** Open the window before awaiting credentials, filesystem work or Google. */
   async loadReview(): Promise<void> {
     if (this.scanning || this.applying || this.closed) return;
     this.scanning = true;
     this.scanError = null;
-    this.selectedActions.clear();
+    this.decisions = undefined;
     this.batchProgress = null;
     this.fileTransfers = [];
     this.render();
@@ -1001,10 +819,6 @@ export class SyncReviewModal extends Modal {
       });
       if (this.closed) return;
       this.review = review;
-      this.selectedActions.clear();
-      this.consumed.clear();
-      this.choices.clear();
-      this.expandedFiles.clear();
       this.batchProgress = null;
     } catch (error) {
       this.scanError =
